@@ -72,7 +72,7 @@ let user: [string, number] = ["Joe", 30];
 ```
 
 ## Enums
-- An enum defines a set of named constants. or a list
+- An enum defines a list of named constants.
 
 ```ts
 enum Direction {
@@ -83,11 +83,12 @@ enum Direction {
 }
 ```
 
-## Object
-- Define object structures using types
+## Object Types
+- An object type defines the structure of an object: the name and type of each property.
+
 ```ts
-let people: {name : string; age : number} = {
-    name : "Joe",
-    age : 30,
-}
+let person: { name: string; age: number } = {
+  name: "Joe",
+  age: 30,
+};
 ```
