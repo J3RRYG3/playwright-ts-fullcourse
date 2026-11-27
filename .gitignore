@@ -7,3 +7,13 @@ node_modules/
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+
+# Variables de entorno (contraseñas, URLs, tokens)
+.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Compilados (por si algún día quitas noEmit)
+dist/
