@@ -33,3 +33,9 @@ se archivo le dice a TypeScript cómo debe revisar y compilar tu código.
 - instalando Playwright
 
 `npm init playwright@latest`
+
+## comando para ejecutar archivos .ts
+- para ejecutar archivos .ts sin compilar a .js que no es lo recomendado ejecutar siempre lo sigueiente:
+
+`node <filename>.ts`
+
