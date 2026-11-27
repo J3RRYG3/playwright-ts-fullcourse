@@ -1,4 +1,4 @@
-# TypeScript Quick Lessons
+# TypeScript Crash Course
 
 ## Naming Conventions
 - **Classes:** PascalCase (every word starts with a capital letter), e.g. `ClassName`.
