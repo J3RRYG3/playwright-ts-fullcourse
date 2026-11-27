@@ -1,41 +1,90 @@
-#Playwright TS full Course
+# Playwright TS Full Course
 
-## configuracion inicial
-- Creating package json file: 
+Proyecto de práctica para aprender automatización de pruebas con **Playwright** y **TypeScript**.
 
-` npm init -y `
+## Contenido
 
-- Instalando TypeScript
+- [Lecciones de TypeScript](ts-crash-course.md)
 
-`npm install -g typescript`
+## Requisitos
 
-si no deja instalarlo de forma global (mac) hazlo de forma local de esta forma:
+- [Node.js](https://nodejs.org) 23.6 o superior, que ejecuta archivos `.ts` de forma nativa.
 
-`nmp install -D typescript`
+## Configuración inicial
 
+### 1. Crear el archivo `package.json`
 
-- Creando archivo tsconfig.json
+```bash
+npm init -y
+```
 
-se archivo le dice a TypeScript cómo debe revisar y compilar tu código.
+### 2. Instalar TypeScript
 
-`npx tsc --init`
+Instálalo de forma local en el proyecto, junto con los tipos de Node.js:
+
+```bash
+npm install -D typescript @types/node
+```
+
+> **Nota:** evita `npm install -g typescript`. En macOS suele fallar con el error `EACCES` por falta de permisos, y la instalación local garantiza que todos usen la misma versión.
+
+### 3. Crear el archivo `tsconfig.json`
+
+Este archivo le dice a TypeScript cómo debe revisar y compilar el código.
+
+```bash
+npx tsc --init
+```
+
+Opciones principales:
 
 | Opción | Para qué sirve |
 |---|---|
-| `target` | A qué versión de JavaScript se convierte tu TS (ES2020, ESNext, etc.) |
+| `target` | A qué versión de JavaScript se convierte el código TS (ES2020, ESNext, etc.) |
 | `module` | El sistema de módulos: `commonjs` (`require`) o `esnext` (`import`) |
 | `strict` | Activa las revisiones estrictas de tipos. Recomendado: `true` |
-| `outDir` | La carpeta donde se guardan los `.js` compilados (por ejemplo `dist/`) |
-| `rootDir` | La carpeta donde está tu código `.ts` |
+| `outDir` | La carpeta donde se guardan los `.js` compilados (por ejemplo, `dist/`) |
+| `rootDir` | La carpeta donde está el código `.ts` |
 | `include` / `exclude` | Qué archivos revisa TS y cuáles ignora |
 | `esModuleInterop` | Permite importar librerías CommonJS con `import x from '...'` |
+| `noEmit` | Solo revisa los tipos, sin generar archivos `.js` |
 
-- instalando Playwright
+### 4. Instalar Playwright
 
-`npm init playwright@latest`
+```bash
+npm init playwright@latest
+```
 
-## comando para ejecutar archivos .ts
-- para ejecutar archivos .ts sin compilar a .js que no es lo recomendado ejecutar siempre lo sigueiente:
+## Comandos
 
-`node <filename>.ts`
+### Ejecutar un archivo `.ts`
 
+Ejecuta el archivo directamente, sin compilarlo a `.js`:
+
+```bash
+node <filename>.ts
+```
+
+> **Nota:** Node.js no soporta `enum` ni `namespace` de forma nativa. Para esos archivos, usa:
+>
+> ```bash
+> npx tsx <filename>.ts
+> ```
+
+### Revisar errores de tipos
+
+```bash
+npx tsc
+```
+
+### Ejecutar los tests de Playwright
+
+```bash
+npx playwright test
+```
+
+### Ver el reporte de resultados
+
+```bash
+npx playwright show-report
+```
