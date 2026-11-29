@@ -20,13 +20,20 @@ playwright-ts-fullcourse/
 ├── tsconfig.json                   # ES2023 + NodeNext, strict, noEmit (ver abajo)
 ├── playwright.config.ts            # Config generada por npm init playwright (testDir ./tests)
 ├── tests/example.spec.ts           # Test de ejemplo de Playwright
+├── tools/pdf/                      # Generador versionado de los PDF (ver tools/pdf/README.md)
+│   ├── books.json                  # Config por libro: entrada, salida, idioma, portada, colores
+│   ├── build.mjs                   # Markdown → HTML → PDF + corrección de marcadores + verificación
+│   ├── styles.css                  # Estilos de impresión (colores por libro como variables CSS)
+│   ├── fix_outline.py              # Restaura títulos de marcadores
+│   ├── verify_pdf.py               # Falla si falta alguna parte/módulo en el PDF
+│   └── package.json, package-lock.json, requirements.txt   # Versiones exactas (node_modules/.venv/.build ignorados)
 └── ts-course/
     ├── typescript-ultimate-course.md   # Manual de TypeScript en inglés (módulos 0–8, 77 ejercicios)
     ├── UltimateTSManual.pdf            # PDF del manual en inglés (335 págs.)
     ├── manual-definitivo-ts.md         # El mismo manual en español latinoamericano (código incluido)
     ├── manual-definitivo-TS.pdf        # PDF en español (353 págs.)
     ├── playwright-ultimate-course.md   # Libro de Playwright en español (7 partes, 21 módulos + apéndice)
-    ├── playwright-ultimate-course.pdf  # PDF del libro de Playwright (462 págs.)
+    ├── playwright-ultimate-course.pdf  # PDF del libro de Playwright (475 págs.)
     ├── ts-crash-course.md              # Apuntes cortos del usuario: NO modificar salvo que lo pida
     └── playwright-course.md            # Prompt antiguo (menciona Gemini); no forma parte del curso actual
 ```
@@ -44,9 +51,10 @@ npx tsx <archivo>.ts          # Ejecuta TS con toda la sintaxis (enum, parameter
 node <archivo>.ts             # Ejecución nativa: solo sintaxis borrable (sin enum/namespace/parameter properties)
 npx playwright test           # Tests de Playwright
 npx playwright test --list    # Lista tests sin ejecutarlos (verificación rápida de config)
+npm run pdf:playwright        # Regenera el PDF del libro de Playwright (también pdf:ts-en, pdf:ts-es, pdf:all)
 ```
 
-No hay scripts en `package.json`. Instala siempre en local (`npm install -D`); `npm install -g` falla con `EACCES` en esta Mac.
+Los únicos scripts de `package.json` son los `pdf:*`. Instala siempre en local (`npm install -D`); `npm install -g` falla con `EACCES` en esta Mac.
 
 ## Configuración clave
 
@@ -65,12 +73,12 @@ No hay scripts en `package.json`. Instala siempre en local (`npm install -D`); `
 
 ## Verificación y generación de PDF
 
-Proceso usado (las herramientas viven en el scratchpad temporal de la sesión y **pueden borrarse**; recréalas si faltan):
+**Verificación del código** (el extractor no está versionado; vive en el scratchpad y puede borrarse, recréalo si falta):
 
 1. Extraer bloques `ts` de un `.md` a una carpeta (script `check_blocks.py`: empareja `// ruta.ts` en la primera línea y guarda la salida documentada del bloque `bash` siguiente).
-2. `npx tsc` con 0 errores; ejecutar cada bloque con `npx tsx` (o `npx playwright test`) y comparar con la salida documentada.
-3. PDF: Markdown → HTML con `marked` 15 + `highlight.js` 11 (anclas estilo GitHub, `<details>` abiertos, portada, saltos de página por módulo/parte) → `page.pdf()` del Chromium de Playwright (Letter, `outline: true`, pie con título y número de página).
-4. Post-proceso con `pypdf`: restaurar los títulos de marcadores (Chromium elimina el espacio donde un título se corta de línea) y fijar metadatos.
+2. `npx tsc` con 0 errores; ejecutar cada bloque con `npx tsx` (o `npx playwright test`) y comparar con la salida documentada. Los laboratorios de verificación (con los paquetes del libro) se crean en el scratchpad.
+
+**PDF:** usa siempre el generador versionado `tools/pdf/` (`npm run pdf:*`; instalación en `tools/pdf/README.md`). Hace Markdown → HTML (`marked` 15.0.12 + `highlight.js` 11.12.0) → `page.pdf()` del Chromium de Playwright → `fix_outline.py` (marcadores) → `verify_pdf.py` (falla si falta una parte o módulo). Los tres PDF se generan en ~31 s; el libro de Playwright (475 págs.) no tiene problemas de memoria ni de timeout.
 
 Si cambias un `.md` que tiene PDF, **regenera su PDF**.
 
@@ -85,11 +93,14 @@ Si cambias un `.md` que tiene PDF, **regenera su PDF**.
 
 - **TS 7:** `ts-node` no funciona; `typescript-eslint` solo soporta TS < 6.1 (ESLint no configurado); `tsc archivo.ts` con tsconfig presente da TS5112; `toSorted`/`toReversed` requieren ES2023; `RegExp.escape` requiere lib ES2025; `tsc --locale es` traduce los errores.
 - **Node 26:** ejecuta `.ts` nativo (type stripping) pero rechaza `enum`, namespaces y parameter properties; en ESM, `Promise.then` corre antes que `process.nextTick`.
-- **Playwright 1.65:** `init-agents --loop=claude` sobrescribe `.mcp.json` (ejecútalo antes de `claude mcp add`); en Allure 3, `issue()`/`tms()` reciben primero la URL; el reporter `blob` vacía su carpeta al iniciar.
-- **Scratchpad:** el directorio temporal se limpió una vez entre sesiones; no guardes ahí nada que deba persistir.
+- **Playwright 1.65:** `init-agents --loop=claude` sobrescribe `.mcp.json` (ejecútalo antes de `claude mcp add`); en Allure 3, `issue()`/`tms()` reciben primero la URL; el reporter `blob` vacía su carpeta al iniciar; `mergeTests` con nombres de fixture repetidos usa la del último argumento; `test.info()` fuera de un test lanza error; las opciones de un reporter pueden contener funciones (se crean en el mismo proceso que la config).
+- **Scratchpad:** el directorio temporal se limpió dos veces entre sesiones (también se perdieron las herramientas de PDF); no guardes ahí nada que deba persistir.
+- **Libro de Playwright completo:** `playwright-ultimate-course.md` tiene ~19 700 líneas con los módulos 1–21 y el apéndice, y su PDF tiene las 7 partes (verificado con `verify_pdf.py`, pdfium y `mdls`). En `~/Desktop/playwright-ultimate-course.pdf` hay una copia del **manual antiguo** (90 págs., 28-nov 08:09): no es el PDF del repo. Si alguien dice que está truncado, verifica primero con `grep -n "^## Módulo" ts-course/playwright-ultimate-course.md`: las vistas previas de GitHub o del IDE pueden cortar archivos grandes.
 
 ## Registro de cambios
 
+- **2026-11-29** — Creado `tools/pdf/` (generador versionado para los tres manuales, con `books.json`, `styles.css`, `verify_pdf.py`, dependencias fijadas y README) y scripts `npm run pdf:*`; `.gitignore` ignora `tools/pdf/node_modules`, `.venv` y `.build`. Regenerados los tres PDF (475, 335 y 353 págs.), todos verificados con todas sus partes y módulos. Diagnóstico del "PDF truncado": no hay truncamiento; la copia del Escritorio es el manual antiguo de 90 págs. README: agregados el libro de Playwright (tabla y árbol), `tools/pdf/` y la sección "PDF manuals".
+- **2026-11-29** — Libro de Playwright ampliado (el usuario eligió "agregar lo que falta", sin reescribir): 12.8 formatos de log ECS/ELK, Datadog y consola coloreada; 13.5 `withIsolatedPage` y `timedStep`; 13.6 `mergeTests`; 14.2 nota de por qué no `ts-node` (TS 7) y 14.7 reporte consolidado con `multiple-cucumber-html-reporter` 4.7.0 (su `customData` es plano: la forma `{ title, data }` no se muestra); 18.6 clase `AiTriageReporter` (etiquetas PRODUCT_BUG/TEST_BUG/FLAKY/ENVIRONMENT, cliente inyectable) y `triage.ts` exporta `TRIAGE_SYSTEM_PROMPT`; 21.1 calificación ponderada 30/25/20/15/10 con mínimo de 60 por dimensión. Todo verificado (tsc 0 errores, tests reales). PDF regenerado: 475 págs. Antes se confirmó que el libro NO estaba truncado. "ShopFlow Enterprise" no se adoptó: ningún sitio público tiene tienda + API + iframe de pago.
 - **2026-11-28** — Creado `CLAUDE.md` con estructura, entorno, convenciones, proceso de verificación/PDF, decisiones y hallazgos; agregado al árbol del README.
 - **2026-11-28** — Libro de Playwright reescrito por completo (`playwright-ultimate-course.md` + PDF de 462 págs.): 7 partes, 21 módulos, apéndice, 91 ejercicios; Gemini eliminado; IA con Anthropic SDK, Claude Code y `@playwright/mcp`.
 - **2026-11-27** — Manual de TypeScript traducido al español (`manual-definitivo-ts.md` + `manual-definitivo-TS.pdf`); correcciones al manual en inglés (` `, TS5097 vs TS2878, mensaje de `__dirname`).

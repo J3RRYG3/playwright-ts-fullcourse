@@ -17,3 +17,7 @@ node_modules/
 
 # Compilados (por si algún día quitas noEmit)
 dist/
+# Herramientas de PDF: dependencias y archivos intermedios (se regeneran)
+tools/pdf/node_modules/
+tools/pdf/.venv/
+tools/pdf/.build/

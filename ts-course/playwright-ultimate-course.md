@@ -8533,6 +8533,110 @@ Con un archivo así, una consulta como "todas las líneas `error` del worker 2 e
 
 **Caso de uso para SDET.** Un test falla una vez de cada cincuenta en CI. El log adjunto muestra que, en los fallos, el paso "iniciar sesión" tarda más de 4 000 ms en el worker 3, mientras que en las ejecuciones exitosas tarda 600 ms. La correlación por worker y por paso apunta a un problema de rendimiento del entorno, no del test.
 
+### 12.8 Formatos enterprise: ELK, Datadog y consola coloreada
+
+**Concepto.** Un mismo evento de log tiene tres audiencias distintas: Elasticsearch/Kibana (ELK), Datadog y la persona que mira la terminal. Cada plataforma espera **nombres de campo distintos** para lo mismo: el nivel se llama `log.level` en ELK y `status` en Datadog. Si envías un JSON genérico, la plataforma lo indexa como texto libre y pierdes los filtros por nivel, servicio o entorno.
+
+**Bajo el capó.** En Winston, un **format** es una función que transforma el objeto `info` (nivel, mensaje y metadatos) antes de que el transporte lo escriba. `winston.format.printf` te deja construir la línea final a mano, así que puedes renombrar campos para cada destino. La convención de ELK es **Elastic Common Schema (ECS)**: `@timestamp`, `log.level`, `service.name`, `service.environment` y un objeto `labels` para tus campos propios. Datadog reserva `status`, `service` y `env`.
+
+```ts
+// core/logging/enterprise-logger.ts
+import winston from 'winston';
+
+export type LogFormat = 'ecs' | 'datadog' | 'pretty';
+
+export interface LogContext {
+  service: string;
+  environment: string;
+  testTitle?: string;
+  workerIndex?: number;
+  step?: string;
+}
+
+// Elastic Common Schema (ECS): los nombres de campo que Kibana/Elasticsearch entienden sin mapeo extra.
+const ecsFormat = winston.format.printf((info) => {
+  const { level, message, timestamp, service, environment, testTitle, workerIndex, step, ...rest } = info;
+  return JSON.stringify({
+    '@timestamp': timestamp,
+    'log.level': level,
+    message,
+    'service.name': service,
+    'service.environment': environment,
+    labels: { test_title: testTitle, worker_index: workerIndex, step },
+    ...rest,
+  });
+});
+
+// Datadog: espera "status" para el nivel y "service"/"env" como etiquetas reservadas.
+const datadogFormat = winston.format.printf((info) => {
+  const { level, message, timestamp, service, environment, ...rest } = info;
+  return JSON.stringify({ timestamp, status: level, message, service, env: environment, ...rest });
+});
+
+// Consola para humanos: color por nivel, contexto corto entre corchetes.
+const prettyFormat = winston.format.combine(
+  winston.format.colorize({ level: true }),
+  winston.format.printf((info) => {
+    const ctx = [info.workerIndex !== undefined ? `w${String(info.workerIndex)}` : '', info.step ?? '']
+      .filter(Boolean)
+      .join(' · ');
+    return `${String(info.timestamp)} ${info.level} ${ctx ? `[${ctx}] ` : ''}${String(info.message)}`;
+  }),
+);
+
+export function createEnterpriseLogger(
+  context: LogContext,
+  format: LogFormat = (process.env.LOG_FORMAT as LogFormat | undefined) ?? 'pretty',
+): winston.Logger {
+  const formats: Record<LogFormat, winston.Logform.Format> = {
+    ecs: ecsFormat,
+    datadog: datadogFormat,
+    pretty: prettyFormat,
+  };
+  return winston.createLogger({
+    level: process.env.LOG_LEVEL ?? 'info',
+    defaultMeta: context,
+    format: winston.format.combine(winston.format.timestamp(), formats[format]),
+    transports: [new winston.transports.Console()],
+  });
+}
+```
+
+El mismo evento, emitido en los tres formatos:
+
+```ts
+// scripts/demo-log-formats.ts
+import { createEnterpriseLogger, type LogFormat } from '../core/logging/enterprise-logger.ts';
+
+for (const format of ['ecs', 'datadog', 'pretty'] satisfies LogFormat[]) {
+  const log = createEnterpriseLogger(
+    { service: 'shop-e2e', environment: 'staging', testTitle: 'checkout completo', workerIndex: 2 },
+    format,
+  );
+  log.child({ step: 'pagar' }).warn('el botón tardó en habilitarse', { waitedMs: 2140 });
+}
+```
+
+Salida real de `npx tsx scripts/demo-log-formats.ts` (el `timestamp` cambia en cada ejecución):
+
+```text
+{"@timestamp":"2026-11-29T08:23:54.988Z","log.level":"warn","message":"el botón tardó en habilitarse","service.name":"shop-e2e","service.environment":"staging","labels":{"test_title":"checkout completo","worker_index":2,"step":"pagar"},"waitedMs":2140}
+{"timestamp":"2026-11-29T08:23:54.990Z","status":"warn","message":"el botón tardó en habilitarse","service":"shop-e2e","env":"staging","step":"pagar","testTitle":"checkout completo","workerIndex":2,"waitedMs":2140}
+2026-11-29T08:23:54.990Z warn [w2 · pagar] el botón tardó en habilitarse
+```
+
+En la terminal, la palabra `warn` de la última línea aparece en amarillo: `colorize` inserta códigos de color ANSI. Por eso el formato `pretty` es solo para consola; nunca lo envíes a un archivo que vaya a leer una máquina.
+
+| `LOG_FORMAT` | Destino | Campo del nivel |
+|---|---|---|
+| `ecs` | Elasticsearch / Kibana (stack ELK) | `log.level` |
+| `datadog` | Datadog Logs | `status` |
+| `pretty` (por defecto) | Terminal local | texto con color |
+
+> **Nota:** La plataforma de logs normalmente no recibe la salida de la consola directamente: en CI, un agente (Filebeat, el Datadog Agent) lee los archivos o la salida estándar del contenedor y los reenvía. Tu responsabilidad como SDET es que cada línea ya salga con los nombres de campo correctos.
+
+**Caso de uso para SDET.** El equipo de plataforma centraliza los logs de producción en Kibana. Si la suite E2E emite en formato ECS, con `service.name: shop-e2e` y la etiqueta `worker_index`, puedes poner en el mismo tablero los errores del backend y los pasos de los tests, y ver en una sola línea de tiempo que el fallo del checkout coincidió con un error 503 del servicio de pagos.
+
 ### Ejercicios del módulo 12
 
 #### Ejercicio 1 (básico): login negativo guiado por JSON
@@ -9534,6 +9638,103 @@ Error: tracing.start: Tracing has been already started
 
 Es un buen ejemplo de por qué un helper Execute-Around debe documentar sus precondiciones: este necesita un contexto **sin** tracing activo.
 
+#### Dos helpers más: `withIsolatedPage` y `timedStep`
+
+El mismo patrón resuelve otras dos necesidades frecuentes:
+
+- **`withIsolatedPage`**: como `withNewSession`, pero si la acción falla **toma una captura antes de cerrar el contexto**. El orden importa: dentro de `finally`, después de `context.close()`, la página ya no existe y no hay nada que fotografiar.
+- **`timedStep`**: envuelve `test.step` y mide su duración. Si el paso supera su presupuesto, agrega una **anotación** al test (`test.info().annotations`), que aparece en el reporte HTML sin hacer fallar el test. Sirve para detectar degradaciones de rendimiento antes de que se conviertan en timeouts.
+
+```ts
+// utils/execute-around-extra.ts
+import { test, type Browser, type BrowserContextOptions, type Page, type TestInfo } from '@playwright/test';
+
+// Página aislada: si la acción falla, adjunta una captura ANTES de cerrar el contexto.
+export async function withIsolatedPage<T>(
+  browser: Browser,
+  testInfo: TestInfo,
+  action: (page: Page) => Promise<T>,
+  options: BrowserContextOptions = {},
+): Promise<T> {
+  const context = await browser.newContext(options);
+  const page = await context.newPage();
+  try {
+    return await action(page);
+  } catch (error) {
+    // Después de close() ya no hay página que fotografiar: la evidencia se toma aquí.
+    await testInfo.attach('pagina-aislada-al-fallar', {
+      body: await page.screenshot(),
+      contentType: 'image/png',
+    });
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+// Paso con presupuesto de tiempo: aparece en el reporte y deja una anotación si se excede.
+export async function timedStep<T>(name: string, budgetMs: number, action: () => Promise<T>): Promise<T> {
+  return test.step(name, async () => {
+    const start = performance.now();
+    try {
+      return await action();
+    } finally {
+      const elapsed = Math.round(performance.now() - start);
+      if (elapsed > budgetMs) {
+        test.info().annotations.push({
+          type: 'slow-step',
+          description: `${name}: ${elapsed} ms (presupuesto ${budgetMs} ms)`,
+        });
+      }
+    }
+  });
+}
+```
+
+```ts
+// tests/modulo-13/execute-around-extra.spec.ts
+import { expect, test } from '@playwright/test';
+import { timedStep, withIsolatedPage } from '../../utils/execute-around-extra.ts';
+
+test('withIsolatedPage adjunta evidencia cuando la acción falla', async ({ browser, baseURL }, testInfo) => {
+  await expect(
+    withIsolatedPage(
+      browser,
+      testInfo,
+      async (page) => {
+        await page.goto('/');
+        // Un localizador que no existe: el clic agota su timeout y lanza.
+        await page.getByRole('button', { name: 'No existe' }).click({ timeout: 1_000 });
+      },
+      { baseURL },
+    ),
+  ).rejects.toThrow('locator.click: Timeout 1000ms exceeded');
+
+  expect(testInfo.attachments.map((attachment) => attachment.name)).toContain('pagina-aislada-al-fallar');
+});
+
+test('timedStep anota los pasos que exceden su presupuesto', async ({ page }) => {
+  await timedStep('abrir el login', 10_000, async () => {
+    await page.goto('/');
+  });
+  // Presupuesto imposible a propósito: 1 ms.
+  await timedStep('iniciar sesión', 1, async () => {
+    await page.getByPlaceholder('Username').fill('standard_user');
+    await page.getByPlaceholder('Password').fill('secret_sauce');
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page.getByTestId('inventory-list')).toBeVisible();
+  });
+
+  const slow = test.info().annotations.filter((annotation) => annotation.type === 'slow-step');
+  expect(slow).toHaveLength(1);
+  expect(slow[0]?.description).toMatch(/^iniciar sesión: \d+ ms \(presupuesto 1 ms\)$/);
+});
+```
+
+Los dos tests pasan. En el primero, `rejects.toThrow` comprueba que el error original (`locator.click: Timeout 1000ms exceeded`) sigue propagándose después de adjuntar la captura: el helper agrega evidencia, pero **nunca se traga el error**. En el segundo, el presupuesto imposible de 1 ms produce exactamente una anotación `slow-step`, con la duración real medida.
+
+> **Nota:** Usa `test.info()` cuando un helper necesita el `TestInfo` del test en curso y no quieres pasarlo como parámetro. Solo funciona mientras un test se está ejecutando; llamado fuera de un test, lanza un error.
+
 ### 13.6 Fixtures a fondo con `test.extend`
 
 **Concepto.** Una **fixture** es un recurso que un test necesita, junto con su preparación y su limpieza: una página, un usuario autenticado, un cliente de API, un registro en la base de datos. En lugar de `beforeEach`/`afterEach` con variables compartidas, el test **declara** lo que necesita en sus parámetros (`async ({ inventory, customer }) => ...`) y Playwright se encarga de crearlo antes y destruirlo después.
@@ -9760,6 +9961,66 @@ npx playwright test --config playwright.auth-matrix.config.ts
 ```
 
 Cada test de `fixtures.spec.ts` corre una vez por proyecto. Si alguien escribe `authStrategy: 'token'` en la configuración, TypeScript lo rechaza, porque `defineConfig<FrameworkOptions>` conoce los valores válidos.
+
+#### Combinar fixtures de varios archivos con `mergeTests`
+
+En un framework grande, las fixtures viven en archivos separados por responsabilidad: datos, sesión, API, logging. Cada archivo exporta su propio `test` extendido. **`mergeTests`** los combina en uno solo, sin que un archivo tenga que conocer al otro:
+
+```ts
+// fixtures/data-fixtures.ts
+import { test as base } from '@playwright/test';
+
+// Fixtures de datos: un correo único por test, sin colisiones entre workers.
+export const test = base.extend<{ uniqueEmail: string }>({
+  uniqueEmail: async ({}, use, testInfo) => {
+    await use(`qa+w${testInfo.workerIndex}-${Date.now()}@example.com`);
+  },
+});
+```
+
+```ts
+// fixtures/session-fixtures.ts
+import { test as base, expect, type Page } from '@playwright/test';
+
+// Fixtures de sesión: una página ya autenticada en saucedemo.
+export const test = base.extend<{ loggedInPage: Page }>({
+  loggedInPage: async ({ page }, use) => {
+    await page.goto('/');
+    await page.getByPlaceholder('Username').fill('standard_user');
+    await page.getByPlaceholder('Password').fill('secret_sauce');
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page.getByTestId('inventory-list')).toBeVisible();
+    await use(page);
+  },
+});
+```
+
+```ts
+// fixtures/index.ts
+import { mergeTests } from '@playwright/test';
+import { test as dataTest } from './data-fixtures.ts';
+import { test as sessionTest } from './session-fixtures.ts';
+
+// Un único "test" con las fixtures de ambos módulos.
+export const test = mergeTests(dataTest, sessionTest);
+export { expect } from '@playwright/test';
+```
+
+```ts
+// tests/modulo-13/merge-tests.spec.ts
+import { expect, test } from '../../fixtures/index.ts';
+
+test('usa fixtures de dos archivos distintos en el mismo test', async ({ loggedInPage, uniqueEmail }) => {
+  await expect(loggedInPage.getByTestId('title')).toHaveText('Products');
+  expect(uniqueEmail).toMatch(/^qa\+w\d+-\d+@example\.com$/);
+});
+```
+
+El test recibe `loggedInPage` (del archivo de sesión) y `uniqueEmail` (del archivo de datos) como si vinieran del mismo `test.extend`, y pasa.
+
+**Bajo el capó.** `mergeTests` une los registros de fixtures de cada `test` en un solo grafo (sección 13.7). Si dos archivos definen una fixture **con el mismo nombre**, gana la del último argumento, así que mantén los nombres únicos por dominio. Para combinar matchers personalizados de `expect` existe la función hermana `mergeExpects`.
+
+**Caso de uso para SDET.** El equipo de API mantiene `fixtures/api-fixtures.ts` y el equipo de UI mantiene `fixtures/ui-fixtures.ts`. Un test E2E híbrido importa el `test` de `fixtures/index.ts`, que es un `mergeTests` de ambos, y cada equipo evoluciona sus fixtures sin tocar el archivo del otro.
 
 ### 13.7 El motor de fixtures por dentro: el grafo de dependencias
 
@@ -10326,6 +10587,8 @@ export const fallo = {
 - **`tags`**: una expresión booleana (`and`, `or`, `not`, paréntesis) que filtra escenarios. Aquí se excluyen `@demo-fallo` (sección 14.7) y `@inestable` (Ejercicio 4), que tienen sus propias configuraciones.
 - Cada `export` con nombre es un **perfil**: se elige con `--profile <nombre>`.
 
+> **Nota:** Muchas guías configuran Cucumber con `ts-node` (`requireModule: ['ts-node/register']`). Ese camino **no funciona con TypeScript 7**: `ts-node` 10.9.2, su última versión, depende de la API de JavaScript del compilador que TypeScript 7 ya no expone, y falla al arrancar con `TypeError: Cannot read properties of undefined (reading 'fileExists')`. Por eso este libro carga los `.ts` de forma nativa (o con `--import tsx`), como se muestra en esta sección.
+
 ### 14.3 El Custom World tipado
 
 **Concepto.** El **World** es un objeto nuevo que Cucumber crea para **cada escenario**. Todos los pasos y hooks de ese escenario lo reciben como `this`, así que es el lugar natural para guardar el estado: el contexto del navegador, la página y la fábrica de Page Objects. Al terminar el escenario, ese World se descarta. Es el equivalente de las fixtures de ámbito `test` de Playwright.
@@ -10714,6 +10977,54 @@ After -> text/plain
 ```
 
 El trace guardado se abre igual que en el Módulo 15: `npx playwright show-trace reports/traces/<id>.zip`. Ahí ves cada acción del escenario, la red y el DOM en el momento del fallo.
+
+#### Reporte consolidado con `multiple-cucumber-html-reporter`
+
+El formateador `html` de Cucumber genera un reporte por ejecución. Cuando la suite corre en varios perfiles, shards o navegadores, cada uno deja su propio `.json` en `reports/`. **`multiple-cucumber-html-reporter`** lee todos esos JSON y los consolida en un solo reporte HTML, con gráficas por funcionalidad, metadatos del entorno y la interfaz en español.
+
+```bash
+npm install -D multiple-cucumber-html-reporter
+```
+
+```ts
+// scripts/cucumber-report.ts
+import os from 'node:os';
+import { generate } from 'multiple-cucumber-html-reporter';
+
+// Lee TODOS los .json de reports/ (uno por perfil, shard o navegador) y los consolida en un solo HTML.
+await generate({
+  jsonDir: 'reports',
+  reportPath: 'reports/cucumber-html',
+  pageTitle: 'Saucedemo · BDD',
+  reportName: 'Resultados BDD de Saucedemo',
+  language: 'es',
+  displayDuration: true,
+  durationInMS: true,
+  openReportInBrowser: false,
+  metadata: {
+    browser: { name: 'chrome', version: '1.65.1 (Playwright)' },
+    device: os.hostname(),
+    platform: { name: os.platform(), version: os.release() },
+  },
+  // En la versión 4.x, customData es un objeto plano con campos predefinidos.
+  customData: {
+    projectName: 'saucedemo-bdd',
+    environment: process.env.TEST_ENV ?? 'local',
+    buildNumber: process.env.GITHUB_RUN_NUMBER ?? 'local',
+    ciPipeline: process.env.GITHUB_ACTIONS === 'true' ? 'GitHub Actions' : 'Ejecución local',
+  },
+});
+```
+
+```bash
+npx cucumber-js && npx tsx scripts/cucumber-report.ts
+```
+
+El script no imprime nada si todo sale bien. Deja `reports/cucumber-html/index.html`, más una página por funcionalidad dentro de `reports/cucumber-html/features/`.
+
+> **Nota:** La versión 4.7.0 (la verificada) cambió la forma de `customData`: ahora es un objeto plano con campos predefinidos (`projectName`, `release`, `testCycle`, `buildNumber`, `environment`, `ciPipeline`…). Muchos tutoriales muestran la forma antigua `{ title, data: [{ label, value }] }`: TypeScript la acepta, porque el tipo admite claves extra, pero esos valores **no aparecen** en el reporte. Lo comprobamos generando el reporte con ambas formas.
+
+**Caso de uso para SDET.** El pipeline de CI corre los escenarios BDD en tres shards. Cada shard sube su `cucumber.json` como artefacto; un job final los descarga todos en `reports/` y ejecuta este script. Negocio recibe un único reporte, en español, con el número de build y el entorno, en lugar de tres reportes parciales.
 
 ### 14.8 Cucumber puro frente a playwright-bdd
 
@@ -13852,7 +14163,7 @@ export function classifyByRules(failure: FailureContext): TriageVerdict | null {
   return null;
 }
 
-const SYSTEM_PROMPT = `Eres un SDET senior que clasifica fallos de pruebas de Playwright.
+export const TRIAGE_SYSTEM_PROMPT = `Eres un SDET senior que clasifica fallos de pruebas de Playwright.
 Categorías:
 - product_bug: la aplicación no cumple el comportamiento esperado.
 - test_bug: la prueba está mal (localizador obsoleto, dato o expectativa incorrectos).
@@ -13876,7 +14187,7 @@ export async function triageFailures(
     const verdict = await claude.extract(
       TriageVerdictSchema,
       `Prueba: ${failure.title}\nArchivo: ${failure.file}:${failure.line}\nProyecto: ${failure.project}\n\nError:\n${failure.errorMessage}\n\nCódigo:\n${failure.errorSnippet}`,
-      { system: SYSTEM_PROMPT, maxTokens: 2000 },
+      { system: TRIAGE_SYSTEM_PROMPT, maxTokens: 2000 },
     );
     // Guardia determinista: la confianza que declara el modelo se acota a [0, 1].
     results.push({ failure, verdict: { ...verdict, confidence: Math.min(1, Math.max(0, verdict.confidence)) }, source: 'ai' });
@@ -14006,6 +14317,231 @@ Sin `AI_ENABLED=true`, el script solo informa los dos fallos que resuelven las r
 ```
 
 > **Caso de uso para SDET:** El resumen aparece en la pestaña *Summary* de la ejecución. El equipo ve primero los `product_bug` con confianza alta, y nadie pierde tiempo en los fallos de entorno, que la regla ya identificó con certeza.
+
+#### `AiTriageReporter`: el triage dentro de la propia ejecución
+
+El script anterior trabaja **después** de la ejecución, sobre el reporte JSON. La alternativa es un **reporter de Playwright** (Módulo 16) que clasifica los fallos en `onEnd`, en el mismo proceso que corre las pruebas: no hace falta un paso extra en el pipeline, y el resultado queda listo al terminar `npx playwright test`.
+
+El reporter **reutiliza las mismas piezas** del clasificador: primero `classifyByRules` (las reglas deterministas), y solo para lo que queda, `extract` con `TriageVerdictSchema` y el mismo prompt, que por eso ahora se exporta como `TRIAGE_SYSTEM_PROMPT`. Para el equipo, muestra las categorías con las etiquetas de los tableros de incidencias: `PRODUCT_BUG`, `TEST_BUG`, `FLAKY` y `ENVIRONMENT`.
+
+```ts
+// core/ai/AiTriageReporter.ts
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { FullConfig, FullResult, Reporter, Suite, TestCase } from '@playwright/test/reporter';
+import { ClaudeClient } from './ClaudeClient.ts';
+import {
+  classifyByRules,
+  TRIAGE_SYSTEM_PROMPT,
+  TriageVerdictSchema,
+  type FailureContext,
+  type TriageResult,
+  type TriageVerdict,
+} from './triage.ts';
+
+export interface AiTriageReporterOptions {
+  /** Archivo Markdown de salida. Por defecto: reports/ai-triage.md */
+  outputFile?: string;
+  /** Cliente inyectable (en pruebas, uno simulado). Por defecto: Claude solo si AI_ENABLED=true. */
+  claude?: Pick<ClaudeClient, 'extract'> | null;
+}
+
+// Etiquetas que ve el equipo en el reporte, en el formato de los tableros de incidencias.
+const LABEL: Record<TriageVerdict['category'], string> = {
+  product_bug: 'PRODUCT_BUG',
+  test_bug: 'TEST_BUG',
+  flaky: 'FLAKY',
+  environment: 'ENVIRONMENT',
+};
+const ANSI = /\u001b\[[0-9;]*m/g;
+
+export default class AiTriageReporter implements Reporter {
+  private root: Suite | undefined;
+  private rootDir = process.cwd();
+  private readonly outputFile: string;
+  private readonly claude: Pick<ClaudeClient, 'extract'> | null;
+
+  constructor(options: AiTriageReporterOptions = {}) {
+    this.outputFile = options.outputFile ?? 'reports/ai-triage.md';
+    this.claude =
+      options.claude !== undefined ? options.claude : process.env.AI_ENABLED === 'true' ? new ClaudeClient() : null;
+  }
+
+  // No escribe en la consola: así convive con 'list' o 'line' en la misma ejecución.
+  printsToStdio(): boolean {
+    return false;
+  }
+
+  onBegin(config: FullConfig, suite: Suite): void {
+    this.root = suite;
+    this.rootDir = config.rootDir;
+  }
+
+  async onEnd(_result: FullResult): Promise<void> {
+    // outcome() ya considera los reintentos: 'flaky' = falló y luego pasó.
+    const failures = (this.root?.allTests() ?? [])
+      .filter((test) => test.outcome() === 'unexpected' || test.outcome() === 'flaky')
+      .map((test) => this.toContext(test));
+
+    const classified: TriageResult[] = [];
+    const pending: { failure: FailureContext; reason: string }[] = [];
+
+    for (const failure of failures) {
+      const byRule = classifyByRules(failure);
+      if (byRule) {
+        classified.push({ failure, verdict: byRule, source: 'rule' });
+        continue;
+      }
+      if (this.claude === null) {
+        pending.push({ failure, reason: 'IA desactivada (AI_ENABLED != true)' });
+        continue;
+      }
+      try {
+        const verdict = await this.claude.extract(TriageVerdictSchema, this.prompt(failure), {
+          system: TRIAGE_SYSTEM_PROMPT,
+          maxTokens: 2000,
+        });
+        const confidence = Math.min(1, Math.max(0, verdict.confidence));
+        classified.push({ failure, verdict: { ...verdict, confidence }, source: 'ai' });
+      } catch (error) {
+        // El triage es una ayuda: un fallo de la IA nunca debe romper la ejecución de las pruebas.
+        pending.push({ failure, reason: `error de IA: ${error instanceof Error ? error.message : String(error)}` });
+      }
+    }
+
+    mkdirSync(path.dirname(this.outputFile), { recursive: true });
+    writeFileSync(this.outputFile, this.render(classified, pending));
+  }
+
+  private toContext(test: TestCase): FailureContext {
+    const failed = test.results.find((result) => result.error !== undefined);
+    return {
+      // titlePath(): ['', proyecto, archivo, ...describes, título]
+      title: test.titlePath().slice(3).filter(Boolean).join(' › '),
+      file: path.relative(this.rootDir, test.location.file),
+      line: test.location.line,
+      project: test.parent.project()?.name ?? '',
+      status: test.outcome(),
+      attempts: test.results.length,
+      errorMessage: (failed?.error?.message ?? '').replace(ANSI, ''),
+      errorSnippet: (failed?.error?.snippet ?? '').replace(ANSI, ''),
+    };
+  }
+
+  private prompt(failure: FailureContext): string {
+    return `Prueba: ${failure.title}\nArchivo: ${failure.file}:${failure.line}\nProyecto: ${failure.project}\n\nError:\n${failure.errorMessage}\n\nCódigo:\n${failure.errorSnippet}`;
+  }
+
+  private render(classified: TriageResult[], pending: { failure: FailureContext; reason: string }[]): string {
+    const lines = ['# Triage automático de fallos', ''];
+    if (classified.length === 0 && pending.length === 0) return [...lines, 'Sin fallos.', ''].join('\n');
+    lines.push('| Prueba | Categoría | Confianza | Fuente | Resumen |', '|---|---|---|---|---|');
+    for (const { failure, verdict, source } of classified) {
+      lines.push(
+        `| ${failure.title} | ${LABEL[verdict.category]} | ${verdict.confidence.toFixed(2)} | ${source} | ${verdict.summary} |`,
+      );
+    }
+    if (pending.length > 0) {
+      lines.push('', '## Sin clasificar', '');
+      for (const { failure, reason } of pending) lines.push(`- ${failure.title}: ${reason}`);
+    }
+    return [...lines, ''].join('\n');
+  }
+}
+```
+
+**Bajo el capó.**
+
+- `onBegin` guarda la suite raíz. En `onEnd`, `suite.allTests()` recorre todas las pruebas y `test.outcome()` da el resultado **final**, ya considerando los reintentos: una prueba que falló y luego pasó devuelve `'flaky'`, no `'unexpected'`.
+- `onEnd` puede devolver una promesa: Playwright espera a que termine (las llamadas a Claude incluidas) antes de cerrar la ejecución.
+- `printsToStdio()` devuelve `false`, así que el reporter convive con `line` o `list` en la consola.
+- Un error de la IA nunca rompe la ejecución: ese fallo pasa a la lista "Sin clasificar" con el motivo.
+
+Se registra en la configuración como cualquier reporter, con su ruta:
+
+```ts
+// playwright.triage.config.ts
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests/modulo-18',
+  testMatch: 'demo-fallos.spec.ts',
+  reporter: [['line'], ['./core/ai/AiTriageReporter.ts', { outputFile: 'reports/ai-triage.md' }]],
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+});
+```
+
+Con la suite de fallos a propósito de esta sección y sin `AI_ENABLED`, el reporter clasifica solo lo que resuelven las reglas. Contenido real de `reports/ai-triage.md`:
+
+```text
+# Triage automático de fallos
+
+| Prueba | Categoría | Confianza | Fuente | Resumen |
+|---|---|---|---|---|
+| Demo de fallos para triage › el servidor de staging | ENVIRONMENT | 1.00 | rule | El navegador no pudo conectarse con el servidor |
+| Demo de fallos para triage › el contador que falla solo la primera vez | FLAKY | 1.00 | rule | Falló y luego pasó en un reintento con el mismo código |
+
+## Sin clasificar
+
+- Demo de fallos para triage › el encabezado de checkboxes: IA desactivada (AI_ENABLED != true)
+- Demo de fallos para triage › el botón de login antiguo: IA desactivada (AI_ENABLED != true)
+```
+
+Para probar el camino de la IA sin red, el reporter acepta un cliente inyectado en sus opciones. Este cliente simulado decide por el texto del error y valida su respuesta falsa con el **mismo** esquema que se le exige a Claude:
+
+```ts
+// core/ai/testing/fake-triage-client.ts
+import type { z } from 'zod';
+import type { ClaudeClient } from '../ClaudeClient.ts';
+
+// Cliente simulado: decide por el texto del error, sin red. schema.parse valida la respuesta falsa
+// contra el MISMO esquema que exigiría a Claude, así que un fake mal escrito también falla.
+export const fakeTriageClient: Pick<ClaudeClient, 'extract'> = {
+  async extract<S extends z.ZodType>(schema: S, prompt: string): Promise<z.infer<S>> {
+    const isLocator = prompt.includes('locator.click: Timeout');
+    return schema.parse({
+      category: isLocator ? 'test_bug' : 'product_bug',
+      confidence: isLocator ? 0.9 : 0.6,
+      summary: isLocator ? 'El localizador #login-button-v1 ya no existe' : 'El encabezado no coincide con el esperado',
+      evidence: [prompt.split('\n').find((line) => line.startsWith('Error')) ?? 'sin línea de error'],
+      suggestedAction: isLocator ? 'Actualizar el localizador' : 'Confirmar el texto con producto',
+    });
+  },
+};
+```
+
+```ts
+// playwright.triage-fake.config.ts
+import { defineConfig, devices } from '@playwright/test';
+import { fakeTriageClient } from './core/ai/testing/fake-triage-client.ts';
+
+// Igual que playwright.triage.config.ts, pero con el cliente simulado inyectado en el reporter.
+export default defineConfig({
+  testDir: './tests/modulo-18',
+  testMatch: 'demo-fallos.spec.ts',
+  reporter: [['line'], ['./core/ai/AiTriageReporter.ts', { outputFile: 'reports/ai-triage.md', claude: fakeTriageClient }]],
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+});
+```
+
+Resultado real con `npx playwright test -c playwright.triage-fake.config.ts`:
+
+```text
+# Triage automático de fallos
+
+| Prueba | Categoría | Confianza | Fuente | Resumen |
+|---|---|---|---|---|
+| Demo de fallos para triage › el encabezado de checkboxes | PRODUCT_BUG | 0.60 | ai | El encabezado no coincide con el esperado |
+| Demo de fallos para triage › el servidor de staging | ENVIRONMENT | 1.00 | rule | El navegador no pudo conectarse con el servidor |
+| Demo de fallos para triage › el botón de login antiguo | TEST_BUG | 0.90 | ai | El localizador #login-button-v1 ya no existe |
+| Demo de fallos para triage › el contador que falla solo la primera vez | FLAKY | 1.00 | rule | Falló y luego pasó en un reintento con el mismo código |
+```
+
+> **Nota:** Las opciones de un reporter no tienen que ser JSON: Playwright crea los reporters en el mismo proceso que carga `playwright.config.ts`, así que un objeto con funciones, como el cliente simulado, llega intacto al constructor. Lo comprobamos con la configuración de arriba.
+
+Para usarlo con Claude de verdad, basta con exportar la API key y activar la IA: `AI_ENABLED=true npx playwright test -c playwright.triage.config.ts`.
+
+**Caso de uso para SDET.** En CI, el reporter deja `reports/ai-triage.md` junto al reporte HTML. Un paso del workflow lo publica como resumen del job (`cat reports/ai-triage.md >> $GITHUB_STEP_SUMMARY`), y quien revisa el pipeline ve de inmediato que de cuatro fallos, uno es un `PRODUCT_BUG` que hay que reportar, uno es un `TEST_BUG` para el equipo de QA, uno es `ENVIRONMENT` y otro es `FLAKY`.
 
 ### 18.7 Self-healing determinista de localizadores
 
@@ -17651,6 +18187,86 @@ Este módulo no enseña una API nueva: comprueba que sabes **combinar** todo lo 
 - Reporte HTML (o blob unificado) de la última ejecución.
 - Trace de al menos un fallo analizado (`trace.zip`).
 - Un archivo `DECISIONS.md` con formato ADR: contexto, opciones consideradas, decisión y consecuencias.
+
+#### Calificación final ponderada
+
+Las rúbricas de cada assignment miden **qué** entregaste. La certificación agrega una segunda lectura, transversal: con la evidencia de **todas** las entregas, el evaluador califica de 0 a 100 cinco dimensiones del trabajo de un Staff SDET, y la nota final es su promedio ponderado.
+
+| Dimensión | Peso | Qué se evalúa | Evidencia típica |
+|---|---|---|---|
+| Arquitectura | 30 % | Separación `core/` / `pages/` / `tests/`, fixtures con el ámbito correcto, patrones justificados | Árbol del proyecto, `DECISIONS.md`, fixtures |
+| Robustez | 25 % | Cero esperas fijas, aislamiento de datos y sesiones, resistencia a reintentos y paralelismo | `--repeat-each`, traces, ejecución con varios workers |
+| Tipado | 20 % | `strict` sin `any`, esquemas Zod en las fronteras (API, entorno, IA), tipos del SDK en lugar de interfaces propias | `npx tsc` en 0 errores, esquemas |
+| Observabilidad | 15 % | Logs estructurados con correlación, `test.step`, adjuntos y reportes que explican el fallo | Reporte HTML/Allure, logs JSON |
+| CI/CD | 10 % | Pipeline reproducible, sharding, reporte unificado, caché y secretos bien gestionados | Workflow, ejecución de los shards |
+
+**Reglas:** se aprueba con **75** o más de nota ponderada **y** ninguna dimensión por debajo de **60**; la distinción exige **90** o más con el mismo mínimo por dimensión. El mínimo existe para que un punto fuerte no oculte un hueco grave: un framework brillante sin pipeline no está listo para producción.
+
+```ts
+// scripts/certification-score.ts
+import assert from 'node:assert/strict';
+
+export const WEIGHTS = {
+  architecture: 0.3,
+  robustness: 0.25,
+  typing: 0.2,
+  observability: 0.15,
+  cicd: 0.1,
+} as const;
+
+export type Dimension = keyof typeof WEIGHTS;
+export type DimensionScores = Record<Dimension, number>; // cada una de 0 a 100
+
+export interface CertificationResult {
+  weighted: number;
+  passed: boolean;
+  distinction: boolean;
+  weakest: Dimension;
+}
+
+const MIN_PER_DIMENSION = 60; // ninguna dimensión puede quedar por debajo
+const PASS = 75;
+const DISTINCTION = 90;
+
+export function scoreCertification(scores: DimensionScores): CertificationResult {
+  const dimensions = Object.keys(WEIGHTS) as Dimension[];
+  for (const dimension of dimensions) {
+    const value = scores[dimension];
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      throw new RangeError(`${dimension} debe estar entre 0 y 100 (recibido: ${value})`);
+    }
+  }
+  // Se redondea a un decimal para que 0.1 + 0.2 no deje residuos de punto flotante en el acta.
+  const weighted = Math.round(dimensions.reduce((sum, d) => sum + scores[d] * WEIGHTS[d], 0) * 10) / 10;
+  const weakest = dimensions.reduce((min, d) => (scores[d] < scores[min] ? d : min));
+  const floorOk = scores[weakest] >= MIN_PER_DIMENSION;
+  return { weighted, passed: weighted >= PASS && floorOk, distinction: weighted >= DISTINCTION && floorOk, weakest };
+}
+
+// Los pesos deben sumar exactamente 100 %.
+assert.equal(Math.round(Object.values(WEIGHTS).reduce((a, b) => a + b, 0) * 100), 100);
+
+const candidates: Record<string, DimensionScores> = {
+  'Ana (equilibrada)': { architecture: 85, robustness: 80, typing: 90, observability: 75, cicd: 70 },
+  'Luis (sin CI/CD)': { architecture: 95, robustness: 90, typing: 95, observability: 90, cicd: 40 },
+  'Marta (distinción)': { architecture: 95, robustness: 92, typing: 90, observability: 88, cicd: 85 },
+};
+for (const [name, scores] of Object.entries(candidates)) {
+  const r = scoreCertification(scores);
+  const verdict = r.distinction ? 'APROBADO CON DISTINCIÓN' : r.passed ? 'APROBADO' : 'NO APROBADO';
+  console.log(`${name}: ${r.weighted.toFixed(1)} -> ${verdict} (dimensión más débil: ${r.weakest})`);
+}
+```
+
+Salida real de `npx tsx scripts/certification-score.ts`:
+
+```text
+Ana (equilibrada): 81.8 -> APROBADO (dimensión más débil: cicd)
+Luis (sin CI/CD): 87.5 -> NO APROBADO (dimensión más débil: cicd)
+Marta (distinción): 91.2 -> APROBADO CON DISTINCIÓN (dimensión más débil: cicd)
+```
+
+Luis tiene la nota ponderada más alta de los dos primeros, pero no aprueba: su 40 en CI/CD está por debajo del mínimo de 60.
 
 ---
 

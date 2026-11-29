@@ -2,7 +2,12 @@
   "name": "playwright-ts-fullcourse",
   "version": "1.0.0",
   "description": "",
-  "scripts": {},
+  "scripts": {
+    "pdf:playwright": "node tools/pdf/build.mjs playwright",
+    "pdf:ts-en": "node tools/pdf/build.mjs typescript-en",
+    "pdf:ts-es": "node tools/pdf/build.mjs typescript-es",
+    "pdf:all": "node tools/pdf/build.mjs all"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/J3RRYG3/playwright-ts-fullcourse.git"

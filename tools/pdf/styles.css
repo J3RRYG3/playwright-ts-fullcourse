@@ -1,0 +1,47 @@
+/* Estilos de impresión de los manuales. build.mjs define --accent, --accent-dark y --accent-soft por libro. */
+@page { size: Letter; margin: 18mm 16mm 20mm 16mm; }
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; font-size: 10.5pt; line-height: 1.55; color: #1f2328; margin: 0; }
+
+.cover { height: 235mm; display: flex; flex-direction: column; justify-content: center; page-break-after: always; border-left: 10px solid var(--accent); padding-left: 14mm; }
+.cover .kicker { color: var(--accent); font-weight: 700; letter-spacing: .12em; text-transform: uppercase; font-size: 11pt; }
+.cover h1 { font-size: 36pt; line-height: 1.12; margin: 6mm 0 8mm; border: 0; }
+.cover .subtitle { font-size: 14pt; color: #57606a; max-width: 150mm; }
+.cover .meta { margin-top: 18mm; font-size: 10pt; color: #57606a; }
+
+h1, h2, h3, h4, h5 { line-height: 1.25; break-after: avoid; page-break-after: avoid; }
+h1.part { page-break-before: always; break-before: page; font-size: 30pt; color: var(--accent); border-left: 10px solid var(--accent); padding: 55mm 0 0 12mm; margin: 0 0 10mm; }
+h2 { font-size: 20pt; border-bottom: 2px solid #d0d7de; padding-bottom: 4px; margin-top: 26px; }
+h2.module { page-break-before: always; break-before: page; color: var(--accent-dark); font-size: 24pt; margin-top: 0; }
+h3 { font-size: 15pt; margin-top: 22px; border-bottom: 1px solid #eaeef2; padding-bottom: 2px; }
+h4 { font-size: 12.5pt; margin-top: 18px; }
+h5 { font-size: 11pt; margin-top: 14px; color: #3d444d; }
+p, li { orphans: 3; widows: 3; }
+a { color: #0969da; text-decoration: none; }
+
+code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9pt; background: #eff1f3; padding: 1px 4px; border-radius: 4px; }
+pre.code { position: relative; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font-size: 8.6pt; line-height: 1.45; }
+pre.code code { background: none; padding: 0; font-size: inherit; }
+pre.code .lang { position: absolute; top: 3px; right: 8px; font-size: 7pt; color: #8c959f; text-transform: uppercase; font-family: -apple-system, Arial, sans-serif; }
+
+table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 9.5pt; }
+th, td { border: 1px solid #d0d7de; padding: 5px 8px; vertical-align: top; text-align: left; }
+th { background: #f6f8fa; }
+tr { break-inside: avoid; page-break-inside: avoid; }
+
+blockquote { margin: 12px 0; padding: 6px 14px; border-left: 4px solid var(--accent); background: var(--accent-soft); color: #1f2328; border-radius: 0 6px 6px 0; }
+blockquote p { margin: 6px 0; }
+details.solution { border: 1px solid #a6d8b5; border-radius: 6px; padding: 4px 14px 8px; margin: 12px 0; background: #f6fbf7; }
+details.solution > summary { font-weight: 700; color: #1a7f37; list-style: none; margin: 6px 0; }
+details.solution > summary::-webkit-details-marker { display: none; }
+hr { border: 0; border-top: 1px solid #d0d7de; margin: 20px 0; }
+
+/* highlight.js con los colores de GitHub (tema claro) */
+.hljs-keyword, .hljs-meta .hljs-keyword, .hljs-template-tag, .hljs-type, .hljs-variable.language_ { color: #cf222e; }
+.hljs-title, .hljs-title.class_, .hljs-title.function_ { color: #8250df; }
+.hljs-attr, .hljs-attribute, .hljs-literal, .hljs-meta, .hljs-number, .hljs-operator, .hljs-variable, .hljs-selector-attr, .hljs-selector-class, .hljs-selector-id { color: #0550ae; }
+.hljs-regexp, .hljs-string, .hljs-meta .hljs-string { color: #0a3069; }
+.hljs-built_in, .hljs-symbol { color: #953800; }
+.hljs-comment, .hljs-code, .hljs-formula { color: #6e7781; font-style: italic; }
+.hljs-section, .hljs-name { color: #116329; font-weight: 600; }

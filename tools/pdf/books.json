@@ -1,0 +1,38 @@
+{
+  "playwright": {
+    "input": "ts-course/playwright-ultimate-course.md",
+    "output": "ts-course/playwright-ultimate-course.pdf",
+    "lang": "es",
+    "locale": "es-MX",
+    "kicker": "Libro de referencia corporativo",
+    "subtitle": "Playwright con TypeScript desde cero hasta nivel Staff SDET: arquitectura del motor, interacción robusta, red y estado, diseño de frameworks, CI/CD, observabilidad y agentes de IA con Claude Code y MCP.",
+    "meta": "7 partes · 21 módulos · apéndice · 91 ejercicios con solución",
+    "accent": "#2ead33",
+    "accentDark": "#1f7a24",
+    "accentSoft": "#f2faf2"
+  },
+  "typescript-en": {
+    "input": "ts-course/typescript-ultimate-course.md",
+    "output": "ts-course/UltimateTSManual.pdf",
+    "lang": "en",
+    "locale": "en-US",
+    "kicker": "Ultimate TypeScript Manual",
+    "subtitle": "From zero programming experience to professional SDET: TypeScript, the runtime, and the type system, applied to test automation with Playwright.",
+    "meta": "9 modules · 77 exercises with solutions",
+    "accent": "#3178c6",
+    "accentDark": "#3178c6",
+    "accentSoft": "#f1f6fd"
+  },
+  "typescript-es": {
+    "input": "ts-course/manual-definitivo-ts.md",
+    "output": "ts-course/manual-definitivo-TS.pdf",
+    "lang": "es",
+    "locale": "es-MX",
+    "kicker": "Manual definitivo de TypeScript",
+    "subtitle": "De cero experiencia en programación a SDET profesional: TypeScript, el runtime y el sistema de tipos, aplicados a la automatización de pruebas con Playwright.",
+    "meta": "9 módulos · 77 ejercicios con solución",
+    "accent": "#3178c6",
+    "accentDark": "#3178c6",
+    "accentSoft": "#f1f6fd"
+  }
+}

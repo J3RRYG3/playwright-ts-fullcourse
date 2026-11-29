@@ -1,0 +1,10 @@
+{
+  "name": "manual-pdf-tools",
+  "private": true,
+  "type": "module",
+  "description": "Generador de los PDF de los manuales (Markdown -> HTML -> PDF con el Chromium de Playwright)",
+  "dependencies": {
+    "highlight.js": "11.12.0",
+    "marked": "15.0.12"
+  }
+}

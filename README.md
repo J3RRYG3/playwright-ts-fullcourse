@@ -8,6 +8,7 @@ A practice project for learning test automation with **Playwright** and **TypeSc
 |---|---|
 | [TypeScript for SDETs: The Ultimate Course](ts-course/typescript-ultimate-course.md) | The main TypeScript manual: 9 modules with exercises and solutions |
 | [Ultimate TypeScript Manual (PDF)](ts-course/UltimateTSManual.pdf) | The same manual as a printable PDF, with bookmarks and every solution visible |
+| [Playwright Ultimate Course](ts-course/playwright-ultimate-course.md) | The corporate Playwright reference book in Spanish: 7 parts, 21 modules and an appendix ([PDF](ts-course/playwright-ultimate-course.pdf)) |
 | [TypeScript para SDETs: El curso definitivo](ts-course/manual-definitivo-ts.md) | The full manual in Latin American Spanish, including the code |
 | [Manual definitivo de TypeScript (PDF)](ts-course/manual-definitivo-TS.pdf) | The Spanish manual as a printable PDF |
 | [TypeScript Quick Lessons](ts-course/ts-crash-course.md) | Short personal notes with the TypeScript basics |
@@ -77,7 +78,10 @@ playwright-ts-fullcourse/
 │   ├── UltimateTSManual.pdf           # The manual as a PDF
 │   ├── manual-definitivo-ts.md        # The manual in Spanish
 │   ├── manual-definitivo-TS.pdf       # The Spanish manual as a PDF
+│   ├── playwright-ultimate-course.md  # The Playwright book (in Spanish)
+│   ├── playwright-ultimate-course.pdf # The Playwright book as a PDF
 │   └── ts-crash-course.md             # Quick TypeScript notes
+├── tools/pdf/                   # PDF generator for the manuals (see tools/pdf/README.md)
 ├── requerimiento.md             # Requirements for the manual
 └── README.md
 ```
@@ -182,6 +186,17 @@ When asked, choose **TypeScript**, put the tests in **tests**, and install the b
 | `npx playwright test --list` | Lists the tests without running them |
 | `npx playwright show-report` | Opens the HTML report of the last run |
 | `npx playwright codegen <url>` | Records your actions in a browser and generates test code |
+
+### PDF manuals
+
+| Command | What it does |
+|---|---|
+| `npm run pdf:playwright` | Regenerates `ts-course/playwright-ultimate-course.pdf` |
+| `npm run pdf:ts-en` | Regenerates `ts-course/UltimateTSManual.pdf` |
+| `npm run pdf:ts-es` | Regenerates `ts-course/manual-definitivo-TS.pdf` |
+| `npm run pdf:all` | Regenerates all three and verifies that every part and module is in each PDF |
+
+The generator lives in [`tools/pdf/`](tools/pdf/README.md); its README explains the one-time setup.
 
 ## Recommended VS Code Extensions
 
