@@ -37,7 +37,11 @@ Si `.venv` no existe, `build.mjs` usa el `python3` del sistema, que entonces nec
    - Asigna clases a las partes (`# Parte …`) y a los módulos (`## Módulo N …`, `## Module N …`, `## Apéndice …`) para los saltos de página.
 2. Imprime el HTML con `page.pdf()` del Chromium de Playwright: tamaño carta, `outline: true` para los marcadores y `tagged: true` para la accesibilidad.
 3. **`fix_outline.py`** restaura los títulos de los marcadores (Chromium elimina el espacio donde un título se corta de línea) y fija el título del documento.
-4. **`verify_pdf.py`** comprueba que **cada** parte y módulo del Markdown tenga su marcador en el PDF final, e imprime la página donde empieza. Si falta alguno, el proceso termina con error.
+4. **`verify_pdf.py`** comprueba el PDF final contra su Markdown y termina con error si algo no cuadra:
+   - **Partes y módulos:** cada uno debe tener su marcador en el PDF. Imprime la página donde empieza cada uno.
+   - **Soluciones:** cuenta los `<summary>` del Markdown y los títulos de solución ("Solution"/"Solución") del PDF; los dos números deben coincidir. Imprime también la página de la última solución.
+
+> **Nota:** Algunos visores integrados en chats y editores dejan de leer un PDF grande alrededor de la página 200, por límite de búfer, y el documento *parece* truncado. Antes de sospechar del generador, corre `verify_pdf.py`: lee el archivo completo y reporta exactamente qué contiene.
 
 ## Archivos
 
@@ -47,7 +51,7 @@ Si `.venv` no existe, `build.mjs` usa el `python3` del sistema, que entonces nec
 | `build.mjs` | El generador |
 | `styles.css` | Estilos de impresión; los colores de cada libro llegan como variables CSS |
 | `fix_outline.py` | Corrige los títulos de los marcadores |
-| `verify_pdf.py` | Verifica que no falte ninguna parte ni módulo |
+| `verify_pdf.py` | Verifica que no falte ninguna parte, módulo ni solución |
 | `package.json`, `package-lock.json`, `requirements.txt` | Versiones exactas de las dependencias |
 
 `node_modules/`, `.venv/` y `.build/` (HTML y PDF intermedios) están en `.gitignore`.
