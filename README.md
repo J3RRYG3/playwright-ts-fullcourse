@@ -65,6 +65,7 @@ npx playwright test
 
 ```
 playwright-ts-fullcourse/
+├── CLAUDE.md                    # Project guide for Claude Code (kept up to date on every change)
 ├── tests/                       # Playwright tests (*.spec.ts)
 │   └── example.spec.ts
 ├── playwright.config.ts         # Playwright configuration: browsers, reporter, retries
