@@ -54,6 +54,7 @@ Todo el código de este libro se compiló con TypeScript en modo estricto y se e
   - [Módulo 8: Archivos, emulación y APIs del navegador](#módulo-8-archivos-emulación-y-apis-del-navegador)
   - [Módulo 9: Autenticación avanzada, sesiones y estado](#módulo-9-autenticación-avanzada-sesiones-y-estado)
   - [Módulo 10: Pruebas de API, intercepción de red y mocking](#módulo-10-pruebas-de-api-intercepción-de-red-y-mocking)
+  - [Módulo 10.B: Arquitectura avanzada de red en tiempo real, seguridad mTLS, component testing y resiliencia empresarial](#módulo-10b-arquitectura-avanzada-de-red-en-tiempo-real-seguridad-mtls-component-testing-y-resiliencia-empresarial)
   - [Módulo 11: Pruebas de regresión visual y accesibilidad](#módulo-11-pruebas-de-regresión-visual-y-accesibilidad)
 - **[Parte IV: Diseño de software, frameworks y BDD](#parte-iv-diseño-de-software-frameworks-y-bdd)**
   - [Módulo 12: Manejo de datos, factorías y logging estructurado](#módulo-12-manejo-de-datos-factorías-y-logging-estructurado)
@@ -7307,6 +7308,1609 @@ Con `notFound: 'abort'` (el valor por defecto) y sin `url`, la página **ni siqu
 
 ---
 
+## Módulo 10.B: Arquitectura avanzada de red en tiempo real, seguridad mTLS, component testing y resiliencia empresarial
+
+El Módulo 10 cubrió el tráfico HTTP clásico: una petición, una respuesta. Las aplicaciones corporativas modernas van más allá: chats y cotizaciones que empujan datos sin que nadie los pida, componentes de interfaz que se prueban antes de existir la página, aplicaciones que funcionan sin conexión, bancos que exigen un certificado en cada conexión y suites de miles de tests cuya estabilidad hay que gobernar con números. Este módulo cubre esas cinco fronteras.
+
+> **Nota:** Todo el código se verificó con @playwright/test 1.65.1 (y @playwright/experimental-ct-react 1.62.1 en la sección 10B.2) contra los servicios públicos indicados en cada sección. Donde un servicio externo resultó inestable, el texto lo dice con los datos medidos.
+
+### 10B.1 Protocolos en tiempo real: WebSockets y Server-Sent Events
+
+#### Qué es un WebSocket
+
+**Concepto.** HTTP funciona como un mostrador: el cliente pregunta y el servidor responde. Si el servidor tiene algo nuevo (un mensaje de chat, un precio), no puede avisar: tiene que esperar a que el cliente vuelva a preguntar. Un **WebSocket** es una línea telefónica abierta: después de establecerla, cualquiera de los dos lados habla cuando quiere (**full-duplex**), sobre la misma conexión TCP.
+
+**Bajo el capó.** Un WebSocket nace como una petición HTTP normal con dos cabeceras especiales, `Upgrade: websocket` y `Connection: Upgrade`. Si el servidor acepta, responde **`101 Switching Protocols`** y, desde ese instante, la conexión deja de hablar HTTP: por ella viajan **frames**, pequeños paquetes de datos de texto, binarios o de control (`ping`, `pong`, `close`). El navegador mantiene esa conexión abierta hasta que alguno de los dos la cierra con un **código de cierre**: `1000` es un cierre normal; `1012`, "el servicio se está reiniciando".
+
+Playwright expone cada conexión con el evento `page.on('websocket')`, y cada frame con los eventos `framesent` y `framereceived` del objeto `WebSocket`. El handshake `101` no forma parte de esa API, pero en Chromium se puede leer directamente del **Chrome DevTools Protocol** (CDP), el mismo canal que Playwright usa internamente (Módulo 1).
+
+Para los ejemplos usaremos dos clientes mínimos, como los de una aplicación real, que se cargan con `page.setContent()`:
+
+```ts
+// support/realtime-clients.ts
+// Clientes mínimos de tiempo real, como los de una aplicación real, para cargar con page.setContent().
+
+// Chat por WebSocket: muestra cada mensaje, envía lo que escribes y se reconecta si el servidor cierra.
+export function chatClientHtml(url: string): string {
+  return `<!doctype html><html lang="es"><body>
+  <p role="status" id="estado">Conectando…</p>
+  <ul aria-label="Mensajes" id="mensajes"></ul>
+  <label>Mensaje <input id="texto"></label>
+  <button id="enviar">Enviar</button>
+  <script>
+    const estado = document.getElementById('estado');
+    const lista = document.getElementById('mensajes');
+    let socket;
+    function conectar() {
+      socket = new WebSocket(${JSON.stringify(url)});
+      socket.onopen = () => { estado.textContent = 'Conectado'; };
+      socket.onmessage = (event) => {
+        const { from, text } = JSON.parse(event.data);
+        const item = document.createElement('li');
+        item.textContent = from + ': ' + text;
+        lista.append(item);
+      };
+      socket.onclose = (event) => {
+        estado.textContent = 'Reconectando… (código ' + event.code + ')';
+        setTimeout(conectar, 200);
+      };
+    }
+    document.getElementById('enviar').onclick = () => {
+      const input = document.getElementById('texto');
+      socket.send(JSON.stringify({ from: 'ana', text: input.value }));
+      input.value = '';
+    };
+    conectar();
+  </script></body></html>`;
+}
+
+// Chat de IA por Server-Sent Events: concatena los "tokens" hasta recibir [DONE].
+export function sseChatHtml(url: string): string {
+  return `<!doctype html><html lang="es"><body>
+  <p role="status" id="estado">Esperando respuesta…</p>
+  <article aria-label="Respuesta" id="respuesta"></article>
+  <script>
+    const respuesta = document.getElementById('respuesta');
+    const estado = document.getElementById('estado');
+    const stream = new EventSource(${JSON.stringify(url)});
+    stream.addEventListener('token', (event) => { respuesta.textContent += JSON.parse(event.data).text; });
+    stream.addEventListener('done', () => { estado.textContent = 'Respuesta completa'; stream.close(); });
+    stream.onerror = () => { estado.textContent = 'Error de conexión'; stream.close(); };
+  </script></body></html>`;
+}
+
+// Ticker de cotizaciones: se suscribe a un símbolo y muestra el último precio con su tendencia.
+export function tickerClientHtml(url: string, symbol: string): string {
+  return `<!doctype html><html lang="es"><body>
+  <h1>${symbol}</h1>
+  <p aria-label="Precio" id="precio">—</p>
+  <p aria-label="Tendencia" id="tendencia"></p>
+  <script>
+    const socket = new WebSocket(${JSON.stringify(url)});
+    let anterior = null;
+    socket.onopen = () => socket.send(JSON.stringify({ type: 'subscribe', symbol: ${JSON.stringify(symbol)} }));
+    socket.onmessage = (event) => {
+      const { price } = JSON.parse(event.data);
+      document.getElementById('precio').textContent = price.toFixed(2);
+      if (anterior !== null) document.getElementById('tendencia').textContent = price > anterior ? 'sube' : price < anterior ? 'baja' : 'igual';
+      anterior = price;
+    };
+  </script></body></html>`;
+}
+```
+
+#### Inspeccionar el handshake y los frames
+
+El servidor público `echo.websocket.org` devuelve cada mensaje que recibe, precedido de un saludo en texto plano (`Request served by …`).
+
+```ts
+// tests/modulo-10b/websocket-inspect.spec.ts
+import { expect, test, type WebSocket } from '@playwright/test';
+import { chatClientHtml } from '../../support/realtime-clients.ts';
+
+test('inspecciona el handshake y los frames de un WebSocket real', async ({ page }) => {
+  // CDP (solo Chromium): el protocolo interno registra el handshake HTTP que la API de alto nivel no expone.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Network.enable');
+  const handshake = new Promise<number>((resolve) => {
+    cdp.on('Network.webSocketHandshakeResponseReceived', (event) => resolve(event.response.status));
+  });
+
+  const sent: string[] = [];
+  const received: string[] = [];
+  const socketPromise = page.waitForEvent('websocket');
+  // echo.websocket.org devuelve cada mensaje; el cliente espera JSON con { from, text }.
+  await page.setContent(chatClientHtml('wss://echo.websocket.org'));
+  const socket: WebSocket = await socketPromise;
+  socket.on('framesent', (frame) => sent.push(String(frame.payload)));
+  socket.on('framereceived', (frame) => received.push(String(frame.payload)));
+
+  expect(socket.url()).toBe('wss://echo.websocket.org/');
+  expect(await handshake).toBe(101);
+  await expect(page.getByRole('status')).toHaveText('Conectado');
+
+  // Se espera el frame de eco ANTES de verificar: los frames llegan de forma asíncrona.
+  const echo = socket.waitForEvent('framereceived', (frame) => String(frame.payload).includes('hola'));
+  await page.getByRole('textbox', { name: 'Mensaje' }).fill('hola');
+  await page.getByRole('button', { name: 'Enviar' }).click();
+  await echo;
+
+  expect(sent).toEqual(['{"from":"ana","text":"hola"}']);
+  expect(received.at(-1)).toBe('{"from":"ana","text":"hola"}');
+  await expect(page.getByRole('list', { name: 'Mensajes' })).toContainText('ana: hola');
+});
+```
+
+Puntos de diseño:
+
+- **`page.waitForEvent('websocket')` antes de `setContent`.** La conexión se abre en cuanto el script de la página corre: si registras el listener después, puedes perder el evento.
+- **Esperar el frame antes de verificar.** `socket.waitForEvent('framereceived', predicado)` termina cuando llega el eco. Comparar los arreglos sin esa espera es una carrera: los frames llegan de forma asíncrona.
+- **El handshake por CDP** devuelve exactamente `101`. CDP solo existe en Chromium: en Firefox y WebKit este paso no aplica.
+
+#### Simular el servidor con `page.routeWebSocket()`
+
+**Concepto.** Probar la interfaz de un chat contra el servidor real es lento y frágil: depende de otros usuarios, de datos y de la red. `page.routeWebSocket(url, handler)` intercepta la conexión antes de que salga del navegador. Dentro del handler, **el test es el servidor**: decide qué mensajes enviar, cuándo y cómo responder, y cuándo cerrar.
+
+| API del objeto `WebSocketRoute` | Para qué |
+|---|---|
+| `ws.send(mensaje)` | Inyectar un mensaje hacia la página |
+| `ws.onMessage(handler)` | Recibir lo que la página envía |
+| `ws.close({ code, reason })` | Cerrar la conexión con un código concreto |
+| `ws.connectToServer()` | Conectar con el servidor real y quedar en medio (proxy) |
+
+```ts
+// tests/modulo-10b/websocket-mock.spec.ts
+import { expect, test } from '@playwright/test';
+import { chatClientHtml } from '../../support/realtime-clients.ts';
+
+const CHAT_URL = 'wss://chat.ejemplo.test/ws';
+
+test('un servidor de chat simulado: inyecta mensajes y verifica los del cliente', async ({ page }) => {
+  const fromClient: string[] = [];
+
+  // Sin connectToServer(): no existe ningún backend; el test ES el servidor.
+  await page.routeWebSocket(CHAT_URL, (ws) => {
+    ws.send(JSON.stringify({ from: 'bot', text: 'Bienvenida al soporte' }));
+    ws.onMessage((message) => {
+      fromClient.push(String(message));
+      const { text } = JSON.parse(String(message)) as { text: string };
+      ws.send(JSON.stringify({ from: 'bot', text: `Recibí: ${text}` }));
+    });
+  });
+
+  await page.setContent(chatClientHtml(CHAT_URL));
+  const messages = page.getByRole('list', { name: 'Mensajes' }).getByRole('listitem');
+  await expect(messages).toHaveText(['bot: Bienvenida al soporte']);
+
+  await page.getByRole('textbox', { name: 'Mensaje' }).fill('mi pedido no llegó');
+  await page.getByRole('button', { name: 'Enviar' }).click();
+
+  await expect(messages).toHaveText(['bot: Bienvenida al soporte', 'bot: Recibí: mi pedido no llegó']);
+  expect(fromClient).toEqual(['{"from":"ana","text":"mi pedido no llegó"}']);
+});
+
+test('una desconexión del servidor dispara la reconexión del cliente', async ({ page }) => {
+  let connections = 0;
+  await page.routeWebSocket(CHAT_URL, (ws) => {
+    connections++;
+    // La primera conexión se cierra con un código de "servicio reiniciándose".
+    if (connections === 1) void ws.close({ code: 1012, reason: 'Service Restart' });
+    else ws.send(JSON.stringify({ from: 'bot', text: 'De vuelta en línea' }));
+  });
+
+  await page.setContent(chatClientHtml(CHAT_URL));
+
+  await expect(page.getByRole('list', { name: 'Mensajes' })).toContainText('bot: De vuelta en línea');
+  await expect(page.getByRole('status')).toHaveText('Conectado');
+  expect(connections).toBe(2);
+});
+
+test('proxy hacia el servidor real modificando mensajes en ambos sentidos', async ({ page }) => {
+  await page.routeWebSocket('wss://echo.websocket.org', (ws) => {
+    const server = ws.connectToServer();
+    // Cliente -> servidor: se reescribe el texto antes de que salga.
+    ws.onMessage((message) => {
+      const payload = JSON.parse(String(message)) as { from: string; text: string };
+      server.send(JSON.stringify({ ...payload, text: payload.text.toUpperCase() }));
+    });
+    // Servidor -> cliente: se descarta el saludo de texto plano del servidor de eco.
+    server.onMessage((message) => {
+      if (String(message).startsWith('{')) ws.send(message);
+    });
+  });
+
+  await page.setContent(chatClientHtml('wss://echo.websocket.org'));
+  await expect(page.getByRole('status')).toHaveText('Conectado');
+  await page.getByRole('textbox', { name: 'Mensaje' }).fill('hola');
+  await page.getByRole('button', { name: 'Enviar' }).click();
+
+  await expect(page.getByRole('list', { name: 'Mensajes' }).getByRole('listitem')).toHaveText(['ana: HOLA']);
+});
+```
+
+Los tres tests pasan, sin ningún backend en los dos primeros:
+
+- **El chat simulado** verifica en ambos sentidos: lo que la interfaz muestra (mensajes inyectados) y lo que la interfaz envía (`fromClient`).
+- **La desconexión** cierra la primera conexión con el código `1012` y comprueba que el cliente se reconecta: `connections` termina en 2. Probar la reconexión contra un servidor real exigiría reiniciarlo a mitad del test.
+- **El proxy** usa `connectToServer()`: los mensajes del cliente se transforman antes de llegar al servidor de eco real (`hola` sale como `HOLA`), y los del servidor se filtran antes de llegar a la página (se descarta el saludo de texto plano).
+
+> **Nota:** En cuanto un handler llama a `ws.onMessage()` (o a `server.onMessage()`), el reenvío automático en ese sentido se desactiva: tú decides qué pasa. Sin `onMessage`, con `connectToServer()` los mensajes fluyen sin cambios.
+
+#### Server-Sent Events: streaming de una sola vía
+
+**Concepto.** Cuando solo el servidor necesita empujar datos (cotizaciones, notificaciones, la respuesta de un modelo de IA que llega palabra por palabra), un WebSocket es más de lo necesario. **Server-Sent Events** (SSE) es una respuesta HTTP que **no termina**: el servidor la mantiene abierta y escribe eventos de texto con el formato `event:`, `data:` y una línea en blanco. El navegador los consume con la API `EventSource`, que además se reconecta sola si la conexión cae.
+
+| | WebSocket | SSE |
+|---|---|---|
+| Dirección | Ambas | Solo servidor → cliente |
+| Protocolo | Propio, después del `101` | HTTP normal (`text/event-stream`) |
+| Reconexión | La programa la aplicación | Automática en `EventSource` |
+| Uso típico | Chat, juegos, colaboración | Notificaciones, cotizaciones, respuestas de LLM |
+| En Playwright | `routeWebSocket`, eventos de frames | `page.route` + `route.fulfill` con `text/event-stream` |
+
+```ts
+// tests/modulo-10b/sse.spec.ts
+import { expect, test } from '@playwright/test';
+import { sseChatHtml } from '../../support/realtime-clients.ts';
+
+test('lee eventos de un stream SSE público real', async ({ page }) => {
+  await page.goto('https://example.com');
+  // Wikimedia publica cada edición de sus wikis como un stream text/event-stream.
+  const domains = await page.evaluate(
+    () =>
+      new Promise<string[]>((resolve, reject) => {
+        const source = new EventSource('https://stream.wikimedia.org/v2/stream/recentchange');
+        const received: string[] = [];
+        source.onmessage = (event: MessageEvent<string>) => {
+          const change = JSON.parse(event.data) as { meta: { domain: string } };
+          received.push(change.meta.domain);
+          if (received.length === 3) {
+            source.close();
+            resolve(received);
+          }
+        };
+        source.onerror = () => {
+          source.close();
+          reject(new Error('El stream SSE falló'));
+        };
+      }),
+  );
+
+  expect(domains).toHaveLength(3);
+  for (const domain of domains) expect(domain).toMatch(/\.(wikipedia|wikidata|wiktionary|wikimedia|wikiquote|wikisource|wikibooks|wikinews|wikiversity|wikivoyage|mediawiki)\.org$/);
+});
+
+test('simula la respuesta en streaming de un chat de IA', async ({ page }) => {
+  const tokens = ['Hola', ', ', 'tu pedido', ' llega', ' mañana.'];
+  // Formato SSE: "event:" + "data:" + línea en blanco por cada evento.
+  const body =
+    tokens.map((text) => `event: token\ndata: ${JSON.stringify({ text })}\n\n`).join('') + 'event: done\ndata: [DONE]\n\n';
+
+  await page.route('https://api.ejemplo.test/chat/stream', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' },
+      body,
+    }),
+  );
+  await page.setContent(sseChatHtml('https://api.ejemplo.test/chat/stream'));
+
+  await expect(page.getByRole('status')).toHaveText('Respuesta completa');
+  await expect(page.getByRole('article', { name: 'Respuesta' })).toHaveText('Hola, tu pedido llega mañana.');
+});
+```
+
+- **El stream real** es el de Wikimedia: cada edición de sus wikis llega como un evento. El test lee tres y cierra la conexión.
+- **El chat de IA simulado** responde con un cuerpo `text/event-stream` que contiene cinco eventos `token` y uno `done`. La interfaz los concatena y marca la respuesta como completa.
+
+> **Nota:** `route.fulfill()` entrega el cuerpo **completo de una vez**: sirve para verificar que la interfaz interpreta bien los eventos, pero no la **cadencia** (por ejemplo, un indicador de "escribiendo…" entre tokens). Para eso hace falta un servidor local que escriba cada evento con una pausa, como el de la sección 10B.3.
+
+**Caso de uso para SDET.** Un asistente de soporte con IA responde en streaming. Con un SSE simulado pruebas, en milisegundos y sin costo, la respuesta normal, una respuesta cortada a la mitad, un evento mal formado y un error de conexión: casos que el modelo real casi nunca produce a demanda.
+
+### 10B.2 Component testing con Playwright
+
+#### JSDOM frente a un navegador real
+
+**Concepto.** Un **test de componente** prueba una pieza de la interfaz (un botón, un formulario, una tabla) aislada de la aplicación completa: sin backend, sin navegación, sin login. Hay dos formas de hacerlo:
+
+| | JSDOM (Jest, Vitest con jsdom) | Component testing de Playwright |
+|---|---|---|
+| Dónde corre el componente | En Node.js, sobre un DOM **simulado** | En Chromium, Firefox y WebKit **reales** |
+| Layout, CSS, visibilidad | No existen: todo mide 0 × 0 | Reales |
+| Eventos | Sintéticos | Del navegador, con las comprobaciones de actionability (Módulo 5) |
+| Capturas visuales | No | `toHaveScreenshot()` |
+| Velocidad | Muy rápido | Rápido (un servidor de Vite compartido) |
+| Detecta un botón tapado por otro elemento | No | Sí |
+
+**Bajo el capó.** Antes de ejecutar, Playwright recorre los tests, encuentra los componentes que se montan y construye con **Vite** un paquete que los incluye. Cada test abre una página servida por ese paquete; `mount()` envía al navegador el componente y sus props **serializadas**. Las funciones que pasas como props (callbacks) no se pueden serializar: Playwright las reemplaza por un puente, así que cuando el componente llama `onChange(2)` en el navegador, tu función corre en **Node.js**, dentro del test.
+
+#### Un subproyecto con su propia versión
+
+> **Nota:** `@playwright/experimental-ct-react` es **experimental** y no sigue el ritmo de Playwright: su última versión publicada es la **1.62.1** (julio de 2026), y depende **exactamente** de `playwright` 1.62.1. No puede convivir en el mismo `package.json` que `@playwright/test` 1.65.1, porque cada una necesita su propia versión del runner y sus propios navegadores. La solución corporativa es un **subproyecto** con sus dependencias aisladas.
+
+```bash
+mkdir component-tests && cd component-tests
+npm init -y && npm pkg set type=module
+npm install -D @playwright/experimental-ct-react@1.62.1 react react-dom @types/react @types/react-dom typescript
+npx playwright install chromium firefox webkit   # los navegadores de la versión 1.62.1
+```
+
+```ts
+// component-tests/playwright-ct.config.ts
+import { defineConfig, devices } from '@playwright/experimental-ct-react';
+
+export default defineConfig({
+  testDir: './src',
+  // Las capturas de referencia de los componentes viven junto al código, una por navegador y plataforma.
+  snapshotDir: './__snapshots__',
+  timeout: 10_000,
+  use: {
+    trace: 'on-first-retry',
+    ctPort: 3100, // puerto del servidor de Vite que sirve los componentes
+  },
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+    { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+  ],
+});
+```
+
+La página donde se montan los componentes y su script de arranque, donde van los estilos globales y los proveedores de contexto (tema, idioma, router):
+
+```html
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Component testing</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./index.tsx"></script>
+  </body>
+</html>
+```
+
+```tsx
+// component-tests/playwright/index.tsx
+// Se ejecuta en el navegador antes de montar cada componente: estilos globales, proveedores, etc.
+import '../src/styles.css';
+```
+
+```css
+/* component-tests/src/styles.css */
+body { font-family: Arial, sans-serif; margin: 16px; }
+.stepper { display: inline-flex; gap: 8px; align-items: center; }
+.stepper button { width: 32px; height: 32px; }
+```
+
+El subproyecto tiene su propio `component-tests/tsconfig.json`: los componentes usan JSX y los resuelve Vite, así que necesitan `jsx: "react-jsx"` y `moduleResolution: "Bundler"` en lugar del `NodeNext` del proyecto principal.
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2023", "lib": ["ES2023", "DOM", "DOM.Iterable"], "module": "ESNext", "moduleResolution": "Bundler",
+    "jsx": "react-jsx", "strict": true, "noEmit": true, "skipLibCheck": true, "allowImportingTsExtensions": true
+  },
+  "include": ["src", "playwright", "playwright-ct.config.ts"]
+}
+```
+
+```ts
+// component-tests/src/global.d.ts
+// TypeScript 7 rechaza los imports de efecto secundario sin tipos (TS2882): Vite sí sabe cargar .css.
+declare module '*.css';
+```
+
+`global.d.ts` existe porque TypeScript 7 rechaza el import de un `.css` sin tipos (`error TS2882: Cannot find module or type declarations for side-effect import of '../src/styles.css'`), aunque Vite sepa cargarlo. Lo comprobamos.
+
+#### `mount()`, props, callbacks y aserciones visuales
+
+```tsx
+// component-tests/src/components/QuantityStepper.tsx
+import { useState } from 'react';
+
+export interface QuantityStepperProps {
+  label: string;
+  min?: number;
+  max?: number;
+  initial?: number;
+  onChange?: (value: number) => void;
+}
+
+export function QuantityStepper({ label, min = 0, max = 10, initial = min, onChange }: QuantityStepperProps) {
+  const [value, setValue] = useState(initial);
+  const update = (next: number) => {
+    setValue(next);
+    onChange?.(next);
+  };
+  return (
+    <div className="stepper" role="group" aria-label={label}>
+      <button type="button" aria-label="Disminuir" disabled={value <= min} onClick={() => update(value - 1)}>
+        −
+      </button>
+      <output aria-live="polite">{value}</output>
+      <button type="button" aria-label="Aumentar" disabled={value >= max} onClick={() => update(value + 1)}>
+        +
+      </button>
+    </div>
+  );
+}
+```
+
+```tsx
+// component-tests/src/components/QuantityStepper.spec.tsx
+import { expect, test } from '@playwright/experimental-ct-react';
+import { QuantityStepper } from './QuantityStepper.tsx';
+
+test('respeta los límites y emite cada cambio', async ({ mount }) => {
+  const changes: number[] = [];
+  const component = await mount(
+    <QuantityStepper label="Cantidad" min={1} max={3} onChange={(value) => changes.push(value)} />,
+  );
+
+  const increase = component.getByRole('button', { name: 'Aumentar' });
+  const decrease = component.getByRole('button', { name: 'Disminuir' });
+
+  await expect(component.getByRole('status')).toHaveText('1');
+  await expect(decrease).toBeDisabled();
+
+  await increase.click();
+  await increase.click();
+  await expect(component.getByRole('status')).toHaveText('3');
+  await expect(increase).toBeDisabled();
+
+  // El callback corre en Node.js: Playwright lo conecta con el componente que vive en el navegador.
+  expect(changes).toEqual([2, 3]);
+});
+
+test('acepta nuevas props con update()', async ({ mount }) => {
+  const component = await mount(<QuantityStepper label="Cantidad" initial={5} />);
+  await expect(component.getByRole('status')).toHaveText('5');
+
+  await component.update(<QuantityStepper label="Cantidad" initial={5} max={5} />);
+  await expect(component.getByRole('button', { name: 'Aumentar' })).toBeDisabled();
+});
+
+test('aspecto visual en el límite superior', async ({ mount }) => {
+  const component = await mount(<QuantityStepper label="Cantidad" initial={10} max={10} />);
+  // Captura solo el componente; la referencia se guarda por navegador y plataforma.
+  await expect(component).toHaveScreenshot('stepper-en-maximo.png');
+});
+```
+
+- **`mount()` devuelve un `Locator`** cuya raíz es el componente: todo `getByRole` se busca dentro de él.
+- **El callback** `onChange` llena un arreglo **de Node.js**: por eso `expect(changes).toEqual([2, 3])` es una aserción normal, sin `expect.poll`. Las dos actualizaciones de la interfaz ya se esperaron con aserciones web-first antes de leerlo.
+- **`component.update()`** vuelve a renderizar con props nuevas, sin desmontar: es como un padre que cambia los datos.
+- **`toHaveScreenshot()`** compara solo el componente. La primera ejecución falla con `A snapshot doesn't exist at …/stepper-en-maximo-chromium-darwin.png, writing actual.`; con `--update-snapshots` se crea una referencia **por navegador y plataforma** (Módulo 11).
+
+Salida real de `npx playwright test -c playwright-ct.config.ts src/components/QuantityStepper.spec.tsx` (sin los tiempos):
+
+```text
+  ✓  3 [chromium] › src/components/QuantityStepper.spec.tsx:5:1 › respeta los límites y emite cada cambio
+  ✓  4 [chromium] › src/components/QuantityStepper.spec.tsx:26:1 › acepta nuevas props con update()
+  ✓  5 [chromium] › src/components/QuantityStepper.spec.tsx:34:1 › aspecto visual en el límite superior
+  ✓  2 [webkit] › src/components/QuantityStepper.spec.tsx:5:1 › respeta los límites y emite cada cambio
+  ✓  6 [webkit] › src/components/QuantityStepper.spec.tsx:26:1 › acepta nuevas props con update()
+  ✓  7 [webkit] › src/components/QuantityStepper.spec.tsx:34:1 › aspecto visual en el límite superior
+  ✓  1 [firefox] › src/components/QuantityStepper.spec.tsx:5:1 › respeta los límites y emite cada cambio
+  ✓  8 [firefox] › src/components/QuantityStepper.spec.tsx:26:1 › acepta nuevas props con update()
+  ✓  9 [firefox] › src/components/QuantityStepper.spec.tsx:34:1 › aspecto visual en el límite superior
+  9 passed
+```
+
+**Caso de uso para SDET.** El equipo de diseño mantiene una librería de componentes compartida por diez aplicaciones. Los tests de componente corren en el pipeline de la librería, en los tres motores, y detectan una regresión de un botón en Safari antes de que llegue a cualquiera de las diez aplicaciones.
+
+### 10B.3 Service Workers y aplicaciones offline
+
+#### El ciclo de vida de un Service Worker
+
+**Concepto.** Un **Service Worker** (SW) es un script que el navegador instala para un sitio y que se coloca **entre la página y la red**, como un proxy programable. Intercepta las peticiones de la página (evento `fetch`) y puede responderlas desde una caché, desde IndexedDB o fabricándolas, sin red. Es lo que permite que una **PWA** (Progressive Web App) funcione offline.
+
+| Fase | Qué pasa |
+|---|---|
+| `register` | La página pide instalar `/sw.js`; el navegador lo descarga |
+| `install` | El SW prepara su caché; con `skipWaiting()` no espera a que cierren las pestañas viejas |
+| `activate` | El SW queda activo; con `clients.claim()` toma el control de las páginas **ya abiertas** |
+| `fetch` | Cada petición de una página controlada pasa por el SW |
+
+**Bajo el capó: un SW y `page.route()` compiten.** Si el SW responde una petición (desde su caché o fabricándola), esa petición **nunca llega a la red**, así que `page.route()` no la ve. La respuesta se marca con `response.fromServiceWorker() === true`. Un test que hace mock con `page.route()` en un sitio con SW puede estar verificando la caché del SW sin saberlo.
+
+#### Observar el ciclo de vida en un sitio real
+
+La demo oficial de Chrome registra un SW que precachea sus recursos:
+
+```ts
+// tests/modulo-10b/service-worker-public.spec.ts
+import { expect, test } from '@playwright/test';
+
+const SAMPLE = 'https://googlechrome.github.io/samples/service-worker/basic/';
+
+test('ciclo de vida: registro, control y respuestas que page.route no ve', async ({ page, context }) => {
+  const registered = context.waitForEvent('serviceworker');
+  await page.goto(SAMPLE);
+  const worker = await registered;
+  expect(worker.url()).toBe(`${SAMPLE}service-worker.js`);
+  expect(context.serviceWorkers()).toHaveLength(1);
+
+  // El documento lo cargó la red, no el SW. Este SW llama a skipWaiting() y clients.claim() al activarse,
+  // así que toma el control unos milisegundos después: se ESPERA ese estado, no se supone.
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+
+  const routed: string[] = [];
+  await page.route('**/*', async (route) => {
+    routed.push(new URL(route.request().url()).pathname.split('/').pop() ?? '');
+    await route.continue();
+  });
+  const fromServiceWorker: string[] = [];
+  page.on('response', (response) => {
+    if (response.fromServiceWorker()) fromServiceWorker.push(new URL(response.url()).pathname.split('/').pop() ?? '');
+  });
+
+  await page.reload();
+
+  expect(await page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
+  expect(fromServiceWorker.length).toBeGreaterThan(0);
+  // Lo que respondió el Service Worker nunca pasó por page.route().
+  for (const file of fromServiceWorker) expect(routed).not.toContain(file);
+});
+
+test.describe('con los Service Workers bloqueados', () => {
+  test.use({ serviceWorkers: 'block' });
+
+  test('la página no registra ninguno y todo pasa por page.route', async ({ page, context }) => {
+    let routed = 0;
+    await page.route('**/*', async (route) => {
+      routed++;
+      await route.continue();
+    });
+    await page.goto(SAMPLE);
+
+    expect(context.serviceWorkers()).toHaveLength(0);
+    expect(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length)).toBe(0);
+    expect(routed).toBeGreaterThan(1);
+  });
+});
+```
+
+- `context.waitForEvent('serviceworker')` termina cuando el SW se registra; `context.serviceWorkers()` lista los activos del contexto.
+- **El primer documento lo cargó la red.** Este SW llama a `skipWaiting()` y `clients.claim()`, así que toma el control unos milisegundos después de activarse. La primera versión del test afirmaba que la página "no está controlada" en la primera visita, y falló 5 de 6 veces bajo carga: era una carrera con `clients.claim()`. La versión correcta **espera** el estado con `page.waitForFunction()`.
+- Tras recargar, las respuestas del SW **no aparecen** en la lista de `page.route()`.
+- Con `serviceWorkers: 'block'`, la página no registra ninguno y todo el tráfico vuelve a pasar por `page.route()`. Es la opción recomendada para cualquier suite que no esté probando el SW en sí.
+
+#### IndexedDB y aislamiento entre tests
+
+Ningún sitio público te deja controlar un SW que escriba en IndexedDB, así que usamos una PWA mínima, servida por un servidor local que el propio test arranca. `127.0.0.1` cuenta como **contexto seguro**, requisito de los Service Workers.
+
+```ts
+// support/local-pwa.ts
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+// Una PWA mínima: el Service Worker responde /api/quote sin red y guarda un registro en IndexedDB.
+// Se sirve desde 127.0.0.1, que el navegador considera un contexto seguro (requisito de los Service Workers).
+const INDEX = `<!doctype html><html lang="es"><body>
+<h1>Cotizador offline</h1>
+<p role="status" id="cotizacion">Cargando…</p>
+<script>
+  navigator.serviceWorker.register('/sw.js');
+  navigator.serviceWorker.ready.then(async () => {
+    if (!navigator.serviceWorker.controller) {
+      // El primer documento no está controlado: se espera a que clients.claim() tome el control.
+      await new Promise((resolve) => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+    }
+    const data = await (await fetch('/api/quote')).json();
+    document.getElementById('cotizacion').textContent = data.symbol + ' ' + data.price + ' (' + data.source + ')';
+  });
+</script></body></html>`;
+
+const SERVICE_WORKER = `
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    await new Promise((resolve, reject) => {
+      const open = indexedDB.open('pwa-db', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('meta', { keyPath: 'key' });
+      open.onsuccess = () => {
+        const tx = open.result.transaction('meta', 'readwrite');
+        tx.objectStore('meta').put({ key: 'activatedAt', version: 'v1' });
+        tx.oncomplete = () => resolve(undefined);
+        tx.onerror = () => reject(tx.error);
+      };
+      open.onerror = () => reject(open.error);
+    });
+    await self.clients.claim();
+  })());
+});
+self.addEventListener('fetch', (event) => {
+  if (new URL(event.request.url).pathname === '/api/quote') {
+    event.respondWith(new Response(JSON.stringify({ symbol: 'ACME', price: 101.5, source: 'service-worker' }), {
+      headers: { 'content-type': 'application/json' },
+    }));
+  }
+});`;
+
+export interface LocalPwa {
+  url: string;
+  close(): Promise<void>;
+}
+
+export async function startLocalPwa(): Promise<LocalPwa> {
+  const server: Server = createServer((request, response) => {
+    if (request.url === '/sw.js') {
+      response.writeHead(200, { 'content-type': 'text/javascript' }).end(SERVICE_WORKER);
+    } else if (request.url === '/api/quote') {
+      // Si esta respuesta aparece, el Service Worker NO interceptó la petición.
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ symbol: 'ACME', price: 0, source: 'servidor' }));
+    } else {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(INDEX);
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+  };
+}
+```
+
+```ts
+// tests/modulo-10b/service-worker-pwa.spec.ts
+import { expect, test as base } from '@playwright/test';
+import { startLocalPwa, type LocalPwa } from '../../support/local-pwa.ts';
+
+type IndexedDbState = {
+  origins: {
+    origin: string;
+    indexedDB?: { name: string; stores: { name: string; records: { value: unknown }[] }[] }[];
+  }[];
+};
+
+// Un servidor por worker: arranca una vez y se cierra al final.
+const test = base.extend<object, { pwa: LocalPwa }>({
+  pwa: [
+    async ({}, use) => {
+      const pwa = await startLocalPwa();
+      await use(pwa);
+      await pwa.close();
+    },
+    { scope: 'worker' },
+  ],
+});
+
+test('el Service Worker responde la API y persiste datos en IndexedDB', async ({ page, context, pwa }) => {
+  await page.goto(pwa.url);
+
+  // La respuesta la fabricó el Service Worker, no el servidor.
+  await expect(page.getByRole('status')).toHaveText('ACME 101.5 (service-worker)');
+  expect(context.serviceWorkers().map((worker) => new URL(worker.url()).pathname)).toEqual(['/sw.js']);
+
+  // storageState puede incluir IndexedDB: lo que el Service Worker escribió al activarse.
+  // Su tipo de retorno no declara el campo indexedDB (Módulo 9), así que se describe la parte que se usa.
+  const state = (await context.storageState({ indexedDB: true })) as unknown as IndexedDbState;
+  const origin = state.origins.find((entry) => entry.origin === pwa.url);
+  const store = origin?.indexedDB?.find((db) => db.name === 'pwa-db')?.stores.find((s) => s.name === 'meta');
+  expect(store?.records.map((record) => record.value)).toEqual([{ key: 'activatedAt', version: 'v1' }]);
+});
+
+test('cada contexto empieza sin Service Worker, caché ni IndexedDB', async ({ browser, pwa }) => {
+  const first = await browser.newContext();
+  const firstPage = await first.newPage();
+  await firstPage.goto(pwa.url);
+  await expect(firstPage.getByRole('status')).toHaveText('ACME 101.5 (service-worker)');
+  await firstPage.evaluate(async () => (await caches.open('datos-del-test-1')).put('/x', new Response('contaminado')));
+
+  // Mismo navegador, mismo origen, contexto nuevo: ningún rastro del anterior.
+  const second = await browser.newContext({ serviceWorkers: 'block' });
+  const secondPage = await second.newPage();
+  await secondPage.goto(pwa.url);
+  const leftovers = await secondPage.evaluate(async () => ({
+    caches: await caches.keys(),
+    databases: (await indexedDB.databases()).map((db) => db.name),
+    registrations: (await navigator.serviceWorker.getRegistrations()).length,
+  }));
+  expect(leftovers).toEqual({ caches: [], databases: [], registrations: 0 });
+
+  await first.close();
+  await second.close();
+});
+```
+
+- **El primer test** comprueba las tres capas: la interfaz muestra `ACME 101.5 (service-worker)` (la respuesta del servidor diría `servidor`), hay un SW registrado en `/sw.js`, y `storageState({ indexedDB: true })` devuelve el registro que el SW escribió al activarse.
+- **El segundo test** demuestra el aislamiento: un contexto nuevo, en el mismo navegador y el mismo origen, empieza **sin cachés, sin bases IndexedDB y sin SW registrados**. Como Playwright crea un contexto nuevo por test, el estado de un SW nunca contamina a otro test; el riesgo aparece solo si reutilizas un contexto o un `storageState` entre tests.
+
+**Caso de uso para SDET.** Una app de ventas de campo debe funcionar sin señal. El test arranca la PWA, espera a que el SW tome el control, corta la red con `context.setOffline(true)` (Módulo 8) y verifica que el catálogo sigue disponible desde la caché, en un contexto limpio cada vez.
+
+### 10B.4 Seguridad: autenticación mutua TLS (mTLS)
+
+#### El handshake con certificado de cliente
+
+**Concepto.** En HTTPS normal, solo el **servidor** demuestra su identidad con un certificado. En **mTLS** (mutual TLS), el **cliente también**: durante el handshake, el servidor pide un certificado (`CertificateRequest`), el cliente envía el suyo (`Certificate`) y firma los datos del handshake con su llave privada (`CertificateVerify`) para demostrar que la posee. Si el certificado falta o no lo firmó una autoridad en la que el servidor confía, la conexión se corta **antes** de que exista cualquier petición HTTP. Bancos, gobiernos y APIs internas lo usan para que solo los dispositivos autorizados puedan siquiera conectarse.
+
+**Bajo el capó.** Playwright inyecta los certificados con la opción `clientCertificates`, que aplica tanto a los contextos de navegador como a los `APIRequestContext`:
+
+| Campo | Para qué |
+|---|---|
+| `origin` | Origen exacto donde se presenta el certificado (`https://host:puerto`) |
+| `certPath` + `keyPath` | Certificado y llave en formato PEM |
+| `pfxPath` | Certificado y llave juntos en un `.pfx` / `.p12` |
+| `passphrase` | Contraseña de la llave cifrada o del `.pfx` |
+
+#### Un servidor mTLS público: badssl.com
+
+`client.badssl.com` exige un certificado de cliente, y badssl publica uno de prueba:
+
+```bash
+mkdir -p certs
+curl -o certs/badssl.com-client.p12 https://badssl.com/certs/badssl.com-client.p12
+curl -o certs/badssl.com-client.pem https://badssl.com/certs/badssl.com-client.pem
+```
+
+```ts
+// tests/modulo-10b/mtls-public.spec.ts
+import { expect, test } from '@playwright/test';
+
+// Certificados públicos de prueba de badssl.com (ver la sección 10B.4 para descargarlos).
+// badssl.com es un servicio público gratuito: a veces tarda segundos o corta conexiones (ECONNRESET).
+// Los reintentos van solo en ESTE archivo, por una causa externa conocida, no como parche global.
+test.describe.configure({ retries: 2 });
+
+test.use({
+  clientCertificates: [
+    { origin: 'https://client.badssl.com', certPath: 'certs/badssl.com-client.pem', keyPath: 'certs/badssl.com-client.pem', passphrase: 'badssl.com' },
+  ],
+});
+
+test('el servidor acepta el handshake con certificado de cliente', { tag: '@external' }, async ({ page }) => {
+  const response = await page.goto('https://client.badssl.com/');
+  expect(response?.status()).toBe(200);
+  await expect(page).toHaveTitle('client.badssl.com');
+  await expect(page.getByText(/requires a client-authenticated TLS handshake/)).toBeVisible();
+});
+
+test('APIRequestContext usa los mismos certificados', { tag: '@external' }, async ({ request }) => {
+  const response = await request.get('https://client.badssl.com/');
+  expect(response.status()).toBe(200);
+});
+
+test('un .p12 con algoritmos heredados se rechaza al crear el contexto', async ({ browser }) => {
+  await expect(
+    browser.newContext({
+      clientCertificates: [{ origin: 'https://client.badssl.com', pfxPath: 'certs/badssl.com-client.p12', passphrase: 'badssl.com' }],
+    }),
+  ).rejects.toThrow('Failed to load client certificate: Unsupported TLS certificate.');
+});
+```
+
+Tres hallazgos reales que este archivo documenta:
+
+1. **Sin certificado, el navegador no ve ningún 400.** `curl` recibe `400 No required SSL certificate was sent`, pero Chromium falla con `net::ERR_CONNECTION_RESET`: el error aparece en `page.goto()`, no en la respuesta.
+2. **El `.p12` de badssl se rechaza.** Cifra el certificado con RC2 de 40 bits (`pbeWithSHA1And40BitRC2-CBC`) y la llave con 3DES, algoritmos heredados que la versión de OpenSSL de Node.js ya no acepta: `browser.newContext()` falla con `Failed to load client certificate: Unsupported TLS certificate.` El certificado es válido hasta 2028; lo viejo es el **empaquetado**. El PEM de badssl (certificado + llave cifrada con `passphrase`) funciona. Para modernizar un `.p12` heredado:
+
+   ```bash
+   openssl pkcs12 -in viejo.p12 -passin pass:CLAVE -clcerts -nokeys -out client-cert.pem
+   openssl pkcs12 -in viejo.p12 -passin pass:CLAVE -nocerts -nodes -out client-key.pem
+   openssl pkcs12 -export -in client-cert.pem -inkey client-key.pem -out moderno.pfx -passout pass:CLAVE \
+     -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256
+   ```
+
+3. **badssl.com es inestable bajo automatización.** Medimos: corriendo cada test 5 veces seguidas, el test del navegador falló 3 veces y el de `APIRequestContext` 4, casi siempre con `ECONNRESET`, mientras `curl` respondía bien. Con 2 reintentos, la mayoría pasa como `flaky`; con 4 workers en paralelo, algunos fallan aun así. Por eso los tests llevan el tag `@external` y reintentos **solo en este archivo**.
+
+> **Nota:** Ningún pipeline debería bloquear un despliegue por un servicio de terceros. Excluye los tests externos de la suite bloqueante con `grepInvert: /@external/` y prueba mTLS en CI contra un servidor propio, como el del Ejercicio 4, que pasó 30 de 30 ejecuciones.
+
+#### Certificados desde el entorno y desde secretos de CI
+
+Los certificados **nunca** se versionan. En local se leen de rutas en variables de entorno; en CI se guardan como secretos en Base64 y se decodifican a archivos temporales.
+
+```ts
+// config/client-certificates.ts
+import { existsSync } from 'node:fs';
+
+export interface ClientCertificate {
+  origin: string;
+  certPath: string;
+  keyPath: string;
+  passphrase?: string;
+}
+
+// Lee la configuración mTLS del entorno y falla rápido, con un mensaje claro, si está incompleta.
+// Devuelve [] si MTLS_ORIGIN no está definido: la suite corre sin certificados.
+export function clientCertificatesFromEnv(env: NodeJS.ProcessEnv = process.env): ClientCertificate[] {
+  const origin = env.MTLS_ORIGIN;
+  if (origin === undefined || origin === '') return [];
+
+  const certPath = env.MTLS_CERT_PATH;
+  const keyPath = env.MTLS_KEY_PATH;
+  const missing = [
+    certPath === undefined || certPath === '' ? 'MTLS_CERT_PATH' : null,
+    keyPath === undefined || keyPath === '' ? 'MTLS_KEY_PATH' : null,
+  ].filter((name): name is string => name !== null);
+  if (missing.length > 0 || certPath === undefined || keyPath === undefined) {
+    throw new Error(`MTLS_ORIGIN está definido pero faltan: ${missing.join(', ')}`);
+  }
+  for (const path of [certPath, keyPath]) {
+    if (!existsSync(path)) throw new Error(`No existe el archivo de certificado: ${path}`);
+  }
+  const passphrase = env.MTLS_PASSPHRASE;
+  return [{ origin, certPath, keyPath, ...(passphrase ? { passphrase } : {}) }];
+}
+```
+
+```ts
+// playwright.mtls.config.ts
+import { defineConfig, devices } from '@playwright/test';
+import { clientCertificatesFromEnv } from './config/client-certificates.ts';
+
+export default defineConfig({
+  testDir: './tests',
+  use: {
+    // Se aplican a todo contexto de navegador y a todo APIRequestContext de la suite.
+    clientCertificates: clientCertificatesFromEnv(),
+  },
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+});
+```
+
+La validación falla rápido y con un mensaje accionable. Salidas reales de `npx playwright test -c playwright.mtls.config.ts --list`:
+
+| Variables definidas | Resultado |
+|---|---|
+| Ninguna | La suite carga sin certificados |
+| Solo `MTLS_ORIGIN` | `Error: MTLS_ORIGIN está definido pero faltan: MTLS_CERT_PATH, MTLS_KEY_PATH` |
+| Rutas a archivos que no existen | `Error: No existe el archivo de certificado: no.crt` |
+| Todas, con archivos válidos | La suite carga con el certificado |
+
+```yaml
+# .github/workflows/mtls-e2e.yml
+name: E2E con mTLS
+on: [push]
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    container: mcr.microsoft.com/playwright:v1.65.1-noble
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm ci
+
+      # Los secretos guardan el certificado y la llave en Base64 (una sola línea, sin saltos).
+      # Se decodifican a archivos con permisos 600 en el directorio temporal del runner.
+      - name: Escribir certificados de cliente
+        env:
+          MTLS_CERT_B64: ${{ secrets.MTLS_CERT_B64 }}
+          MTLS_KEY_B64: ${{ secrets.MTLS_KEY_B64 }}
+        run: |
+          umask 077
+          echo "$MTLS_CERT_B64" | base64 --decode > "$RUNNER_TEMP/client.crt"
+          echo "$MTLS_KEY_B64" | base64 --decode > "$RUNNER_TEMP/client.key"
+
+      - name: Pruebas
+        env:
+          MTLS_ORIGIN: https://banca.qa.ejemplo.com
+          MTLS_CERT_PATH: ${{ runner.temp }}/client.crt
+          MTLS_KEY_PATH: ${{ runner.temp }}/client.key
+          MTLS_PASSPHRASE: ${{ secrets.MTLS_PASSPHRASE }}
+        run: npx playwright test -c playwright.mtls.config.ts
+
+      # Los archivos con secretos se borran aunque las pruebas fallen.
+      - name: Limpiar certificados
+        if: always()
+        run: rm -f "$RUNNER_TEMP/client.crt" "$RUNNER_TEMP/client.key"
+```
+
+Para crear el secreto, codifica el archivo en una sola línea (`base64 -i client.crt | tr -d '\n'` en macOS) y pégalo en **Settings → Secrets and variables → Actions** del repositorio. `umask 077` crea los archivos con permisos solo para el usuario del runner, y el paso final con `if: always()` los borra aunque las pruebas fallen.
+
+**Caso de uso para SDET.** El portal de banca corporativa solo acepta conexiones de equipos con un certificado emitido por la CA del banco. Con `clientCertificates`, la misma suite E2E corre en la laptop del QA (rutas locales) y en CI (secretos), sin cambiar una línea de los tests.
+
+### 10B.5 Gobernanza de la inestabilidad a escala
+
+#### Métricas de un Staff SDET
+
+Con 3 000 tests, un 1 % de tests inestables significa 30 fallos aleatorios por ejecución: el pipeline nunca está verde y el equipo deja de creerle. A esa escala, la estabilidad se gobierna con métricas, no con intuición.
+
+| Métrica | Fórmula | Umbral típico | Qué indica |
+|---|---|---|---|
+| **Flaky rate** | Tests que pasaron solo tras reintentar ÷ tests ejecutados | < 1 % | Confianza en la señal del pipeline |
+| **MTTR** de tests inestables | Promedio de (fecha de salida de cuarentena − fecha de entrada) | < 5 días | Si el equipo realmente arregla, o solo aísla |
+| **Test SLA** | Duración de cada test contra su presupuesto | 100 % dentro | Degradaciones de rendimiento antes de que sean timeouts |
+| **Tamaño de la cuarentena** | Tests aislados en este momento | Estable o bajando | Deuda de calidad acumulada |
+
+#### Cuarentena automática
+
+**Concepto.** Un test inestable no debe bloquear despliegues (genera falsas alarmas), pero tampoco debe desaparecer (oculta un bug real o una prueba mal hecha). La **cuarentena** lo mueve a una suite **en observación**: sigue corriendo y reportándose, pero no bloquea, y tiene un responsable y una fecha.
+
+El diseño tiene tres piezas: un **registro** versionado (`quarantine.json`), una **configuración** que construye los proyectos a partir de ese registro, y un **script** que lee el reporte JSON y agrega los tests `flaky` automáticamente.
+
+```ts
+// governance/quarantine.ts
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+export interface QuarantineEntry {
+  title: string;
+  since: string; // fecha ISO en que entró a cuarentena
+  ticket: string; // incidencia que lo sigue; "PENDIENTE" hasta que alguien la cree
+  resolvedAt?: string; // fecha ISO en que se arregló y volvió a la suite bloqueante
+}
+
+export const QUARANTINE_FILE = 'governance/quarantine.json';
+
+export function readQuarantine(file = QUARANTINE_FILE): QuarantineEntry[] {
+  if (!existsSync(file)) return [];
+  return JSON.parse(readFileSync(file, 'utf8')) as QuarantineEntry[];
+}
+
+export function writeQuarantine(entries: QuarantineEntry[], file = QUARANTINE_FILE): void {
+  writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+// Solo los que siguen en cuarentena: sin fecha de resolución.
+export function activeQuarantine(entries: QuarantineEntry[]): QuarantineEntry[] {
+  return entries.filter((entry) => entry.resolvedAt === undefined);
+}
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// grep no compara contra el título solo: compara contra "proyecto archivo describe título @tags".
+// El patrón exige el título completo precedido de un espacio y seguido del final o de un tag,
+// para que "checkout" no coincida con "checkout estable". Requiere títulos únicos.
+export function quarantinePattern(entries: QuarantineEntry[]): RegExp | null {
+  const active = activeQuarantine(entries);
+  if (active.length === 0) return null;
+  return new RegExp(`\\s(?:${active.map((entry) => escapeRegExp(entry.title)).join('|')})(?:\\s@|$)`);
+}
+```
+
+> **Nota:** `grep` y `grepInvert` **no** comparan contra el título del test, sino contra una cadena con el proyecto, el archivo, los `describe`, el título y los tags, separados por espacios (por ejemplo, `blocking demo.spec.ts reloj del inventario @tag`). La primera versión del patrón usaba `^título$` y no coincidía con nada: el test inestable seguía en la suite bloqueante. Lo detectamos con `--list`.
+
+```ts
+// playwright.governance.config.ts
+import { defineConfig } from '@playwright/test';
+import { quarantinePattern, readQuarantine } from './governance/quarantine.ts';
+
+const quarantined = quarantinePattern(readQuarantine());
+// Un patrón que no coincide con nada: el proyecto de cuarentena queda vacío si no hay tests aislados.
+const NOTHING = /$^/;
+
+export default defineConfig({
+  testDir: './tests/gobernanza',
+  projects: [
+    {
+      // Bloquea el despliegue: todo MENOS lo que está en cuarentena. Sin reintentos que oculten fallos.
+      name: 'blocking',
+      retries: 0,
+      ...(quarantined ? { grepInvert: quarantined } : {}),
+    },
+    {
+      // En observación: solo lo que está en cuarentena. Sus fallos se reportan pero no bloquean.
+      name: 'quarantine',
+      retries: 2,
+      grep: quarantined ?? NOTHING,
+    },
+  ],
+});
+```
+
+```ts
+// governance/update-quarantine.ts
+// Uso: npx tsx governance/update-quarantine.ts <reporte.json>
+import { readFileSync } from 'node:fs';
+import type { JSONReport, JSONReportSuite } from '@playwright/test/reporter';
+import { activeQuarantine, readQuarantine, writeQuarantine, type QuarantineEntry } from './quarantine.ts';
+
+function flakyTitles(report: JSONReport): string[] {
+  const titles: string[] = [];
+  const visit = (suite: JSONReportSuite): void => {
+    for (const spec of suite.specs) {
+      if (spec.tests.some((test) => test.status === 'flaky')) titles.push(spec.title);
+    }
+    for (const child of suite.suites ?? []) visit(child);
+  };
+  for (const suite of report.suites) visit(suite);
+  return titles;
+}
+
+const reportPath = process.argv[2];
+if (reportPath === undefined) throw new Error('Uso: update-quarantine.ts <reporte.json>');
+const report = JSON.parse(readFileSync(reportPath, 'utf8')) as JSONReport;
+
+const entries = readQuarantine();
+const alreadyActive = new Set(activeQuarantine(entries).map((entry) => entry.title));
+const added: QuarantineEntry[] = flakyTitles(report)
+  .filter((title) => !alreadyActive.has(title))
+  .map((title) => ({ title, since: new Date().toISOString().slice(0, 10), ticket: 'PENDIENTE' }));
+
+writeQuarantine([...entries, ...added]);
+console.log(added.length === 0 ? 'Sin tests nuevos para cuarentena' : `En cuarentena: ${added.map((e) => e.title).join(', ')}`);
+```
+
+Para demostrarlo, una suite con un test que falla solo en su primer intento, el patrón exacto de un test inestable:
+
+```ts
+// tests/gobernanza/demo.spec.ts
+import { expect, test } from '@playwright/test';
+
+test('checkout estable', () => {
+  expect(1 + 1).toBe(2);
+});
+
+test('reloj del inventario', ({}, testInfo) => {
+  // Simula un test inestable: falla en el primer intento y pasa en el reintento.
+  expect(testInfo.retry, 'falla solo en el primer intento').toBeGreaterThan(0);
+});
+
+test('búsqueda de productos', () => {
+  expect('Sauce Labs Backpack').toContain('Backpack');
+});
+```
+
+> **Nota:** El primer parámetro de un test **debe** ser un patrón de desestructuración, aunque no uses ninguna fixture: `({}, testInfo)`. Playwright lo analiza para saber qué fixtures inyectar, y con `(_args, testInfo)` el archivo no carga: `First argument must use the object destructuring pattern: _args`. Lo comprobamos.
+
+El flujo completo, con salidas reales:
+
+```bash
+# 1. Detección: la suite bloqueante con un reintento, para distinguir "flaky" de "falla"
+npx playwright test -c playwright.governance.config.ts --project=blocking --retries=1 --reporter=json > governance/report.json
+#    stats: { expected: 2, flaky: 1, unexpected: 0 }
+
+# 2. Cuarentena automática
+npx tsx governance/update-quarantine.ts governance/report.json
+#    En cuarentena: reloj del inventario
+
+# 3. Idempotente: ejecutarlo otra vez no duplica entradas
+npx tsx governance/update-quarantine.ts governance/report.json
+#    Sin tests nuevos para cuarentena
+```
+
+`governance/quarantine.json` queda así:
+
+```json
+[
+  {
+    "title": "reloj del inventario",
+    "since": "2026-11-29",
+    "ticket": "PENDIENTE"
+  }
+]
+```
+
+Y los proyectos se reconstruyen solos (`npx playwright test -c playwright.governance.config.ts --list`):
+
+```text
+  [blocking] › demo.spec.ts:4:1 › checkout estable
+  [blocking] › demo.spec.ts:13:1 › búsqueda de productos
+  [quarantine] › demo.spec.ts:8:1 › reloj del inventario
+Total: 3 tests in 1 file
+```
+
+La suite `blocking` ahora pasa sin reintentos (`2 passed`), y `quarantine` reporta el test aislado como `1 flaky`, sin bloquear.
+
+#### Medir flaky rate y MTTR
+
+```ts
+// governance/suite-metrics.ts
+// Uso: npx tsx governance/suite-metrics.ts <reporte.json> [historial-de-cuarentena.json]
+import { readFileSync } from 'node:fs';
+import type { JSONReport, JSONReportSuite, JSONReportTest } from '@playwright/test/reporter';
+import { activeQuarantine, readQuarantine } from './quarantine.ts';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function allTests(report: JSONReport): JSONReportTest[] {
+  const tests: JSONReportTest[] = [];
+  const visit = (suite: JSONReportSuite): void => {
+    for (const spec of suite.specs) tests.push(...spec.tests);
+    for (const child of suite.suites ?? []) visit(child);
+  };
+  for (const suite of report.suites) visit(suite);
+  return tests;
+}
+
+const [reportPath, historyPath] = process.argv.slice(2);
+if (reportPath === undefined) throw new Error('Uso: suite-metrics.ts <reporte.json> [historial.json]');
+const report = JSON.parse(readFileSync(reportPath, 'utf8')) as JSONReport;
+const tests = allTests(report).filter((test) => test.status !== 'skipped');
+
+// Flaky rate: tests que necesitaron reintentos para pasar, sobre el total ejecutado.
+const flaky = tests.filter((test) => test.status === 'flaky').length;
+const flakyRate = tests.length === 0 ? 0 : (flaky / tests.length) * 100;
+
+// MTTR: tiempo medio entre que un test entra a cuarentena y vuelve a la suite bloqueante.
+const history = readQuarantine(historyPath);
+const resolved = history.filter((entry) => entry.resolvedAt !== undefined);
+const mttrDays =
+  resolved.length === 0
+    ? null
+    : resolved.reduce((sum, entry) => sum + (Date.parse(entry.resolvedAt ?? '') - Date.parse(entry.since)), 0) /
+      resolved.length /
+      DAY_MS;
+
+console.log(`Tests ejecutados: ${tests.length}`);
+console.log(`Flaky rate: ${flakyRate.toFixed(1)} % (${flaky} de ${tests.length})`);
+console.log(`En cuarentena ahora: ${activeQuarantine(history).length}`);
+console.log(`MTTR de tests inestables: ${mttrDays === null ? 'sin datos' : `${mttrDays.toFixed(1)} días (${resolved.length} resueltos)`}`);
+```
+
+Con el reporte del paso 1 y un historial con tres tests ya resueltos (2, 1 y 6 días en cuarentena):
+
+```json
+[
+  { "title": "pago con tarjeta guardada", "since": "2026-11-02", "ticket": "QA-311", "resolvedAt": "2026-11-04" },
+  { "title": "filtro por categoría", "since": "2026-11-10", "ticket": "QA-342", "resolvedAt": "2026-11-11" },
+  { "title": "exportar reporte a PDF", "since": "2026-11-15", "ticket": "QA-358", "resolvedAt": "2026-11-21" },
+  { "title": "reloj del inventario", "since": "2026-11-29", "ticket": "QA-371" }
+]
+```
+
+Salida real de `npx tsx governance/suite-metrics.ts governance/report.json governance/quarantine-history.example.json`:
+
+```text
+Tests ejecutados: 3
+Flaky rate: 33.3 % (1 de 3)
+En cuarentena ahora: 1
+MTTR de tests inestables: 3.0 días (3 resueltos)
+```
+
+Un flaky rate de 33 % en una suite de 3 tests es solo la demostración; en una suite real, este script corre sobre el reporte de cada ejecución nocturna y publica la tendencia.
+
+**Políticas que hacen funcionar la cuarentena:**
+
+- **Entrada automática, salida manual.** El script aísla; solo una persona, con el arreglo hecho, agrega `resolvedAt`.
+- **Ticket obligatorio.** Un `ticket: "PENDIENTE"` de más de 2 días es una alerta para el responsable de calidad.
+- **Límite de tiempo.** Un test con más de 14 días en cuarentena se arregla o se borra: un test que nadie mira no protege nada.
+- **La cuarentena no es para bugs del producto.** Si el fallo es determinista, es un bug: se reporta, no se aísla.
+
+**Caso de uso para SDET.** El lunes, el script nocturno pone en cuarentena tres tests. El tablero de calidad muestra el flaky rate de la semana, el MTTR del mes y la lista de cuarentena con sus tickets. La conversación con el equipo deja de ser "los tests fallan mucho" y pasa a ser "tenemos 3 tests aislados, MTTR de 3 días, y uno sin ticket".
+
+### Ejercicios del módulo 10.B
+
+#### Ejercicio 1 (básico): inspeccionar los frames de un WebSocket público
+
+Con el cliente de chat de la sección 10B.1 conectado a `wss://echo.websocket.org`, envía tres mensajes ("uno", "dos", "tres") y verifica con los eventos de frames que cada mensaje enviado regresa como eco, en el mismo orden.
+
+**Criterios de verificación:**
+
+| Comprobación | Resultado esperado |
+|---|---|
+| Frames enviados | Tres JSON `{"from":"ana","text":…}`, en orden |
+| Frames JSON recibidos | Idénticos a los enviados (el saludo de texto plano se ignora) |
+| Lista de mensajes en la página | `ana: uno`, `ana: dos`, `ana: tres` |
+| Esperas fijas | Ninguna |
+
+<details>
+<summary>Solución</summary>
+
+```ts
+// tests/modulo-10b/exercise-1.spec.ts
+import { expect, test } from '@playwright/test';
+import { chatClientHtml } from '../../support/realtime-clients.ts';
+
+test('cada mensaje enviado regresa como eco, en orden', async ({ page }) => {
+  const sent: string[] = [];
+  const echoes: string[] = [];
+  page.on('websocket', (socket) => {
+    socket.on('framesent', (frame) => sent.push(String(frame.payload)));
+    socket.on('framereceived', (frame) => {
+      // El primer frame del servidor es un saludo en texto plano: solo interesan los JSON.
+      if (String(frame.payload).startsWith('{')) echoes.push(String(frame.payload));
+    });
+  });
+
+  await page.setContent(chatClientHtml('wss://echo.websocket.org'));
+  await expect(page.getByRole('status')).toHaveText('Conectado');
+
+  const words = ['uno', 'dos', 'tres'];
+  for (const word of words) {
+    await page.getByRole('textbox', { name: 'Mensaje' }).fill(word);
+    await page.getByRole('button', { name: 'Enviar' }).click();
+  }
+
+  // Se espera a que lleguen los tres ecos antes de comparar los arreglos.
+  await expect.poll(() => echoes.length).toBe(3);
+  expect(sent).toEqual(words.map((text) => JSON.stringify({ from: 'ana', text })));
+  expect(echoes).toEqual(sent);
+  await expect(page.getByRole('list', { name: 'Mensajes' }).getByRole('listitem')).toHaveText(words.map((w) => `ana: ${w}`));
+});
+```
+
+`expect.poll(() => echoes.length).toBe(3)` espera a que lleguen los tres ecos antes de comparar. Sin esa espera, el test compararía un arreglo incompleto. El filtro `startsWith('{')` descarta el saludo del servidor, que es texto plano.
+
+</details>
+
+#### Ejercicio 2 (intermedio): un ticker de cotizaciones simulado
+
+`tickerClientHtml(url, symbol)`, en `support/realtime-clients.ts`, se suscribe a un símbolo y muestra el último precio y su tendencia ("sube", "baja" o "igual"). Con `page.routeWebSocket()`, simula el servidor de cotizaciones: verifica el mensaje de suscripción del cliente e inyecta los precios 100, 101.25 y 99.5, comprobando la interfaz después de cada uno.
+
+**Criterios de verificación:**
+
+| Precio inyectado | Precio mostrado | Tendencia |
+|---|---|---|
+| (suscripción) | — | El cliente envió `{"type":"subscribe","symbol":"ACME"}` |
+| 100 | `100.00` | vacía (no hay precio anterior) |
+| 101.25 | `101.25` | `sube` |
+| 99.5 | `99.50` | `baja` |
+
+Restricción: el test decide **cuándo** llega cada precio; nada de `setTimeout` dentro del handler.
+
+<details>
+<summary>Solución</summary>
+
+```ts
+// tests/modulo-10b/exercise-2.spec.ts
+import { expect, test } from '@playwright/test';
+import { tickerClientHtml } from '../../support/realtime-clients.ts';
+
+const TICKER_URL = 'wss://cotizaciones.ejemplo.test/stream';
+
+test('el ticker muestra cada precio inyectado y su tendencia', async ({ page }) => {
+  const subscriptions: string[] = [];
+  let push: (price: number) => void = () => {};
+
+  await page.routeWebSocket(TICKER_URL, (ws) => {
+    ws.onMessage((message) => {
+      subscriptions.push(String(message));
+    });
+    // El test controla CUÁNDO llega cada precio: nada de setTimeout.
+    push = (price) => ws.send(JSON.stringify({ symbol: 'ACME', price }));
+  });
+
+  await page.setContent(tickerClientHtml(TICKER_URL, 'ACME'));
+  await expect.poll(() => subscriptions).toEqual(['{"type":"subscribe","symbol":"ACME"}']);
+
+  const price = page.getByLabel('Precio');
+  const trend = page.getByLabel('Tendencia');
+
+  push(100);
+  await expect(price).toHaveText('100.00');
+  await expect(trend).toHaveText('');
+
+  push(101.25);
+  await expect(price).toHaveText('101.25');
+  await expect(trend).toHaveText('sube');
+
+  push(99.5);
+  await expect(price).toHaveText('99.50');
+  await expect(trend).toHaveText('baja');
+});
+```
+
+La clave es `push`: el handler guarda una función que envía un precio por **esa** conexión, y el test la llama entre aserciones. Así cada paso es determinista: el precio llega cuando el test lo decide, y la aserción web-first espera a que la interfaz lo muestre. Con `setTimeout` en el handler, el test dependería de tiempos y sería inestable.
+
+</details>
+
+#### Ejercicio 3 (intermedio): un componente aislado con component testing
+
+En el subproyecto `component-tests/` de la sección 10B.2, crea un componente `RatingStars` **controlado**: recibe `value` y `onRate`, dibuja `max` estrellas como un grupo de radios accesible y, al hacer clic en una, llama `onRate(n)` sin cambiar su propio estado.
+
+**Criterios de verificación:**
+
+| Comprobación | Resultado esperado |
+|---|---|
+| Estrellas con `max` por defecto | 5 radios, nombres "1 de 5" … "5 de 5" |
+| Con `value={2}` | Solo "2 de 5" está marcado |
+| Clic en "4 de 5" | `onRate` recibe `4` |
+| Clic sin nueva prop `value` | La selección no cambia (componente controlado) |
+| `update()` con `value={5}` | "5 de 5" marcado y texto `★★★★★` |
+| Navegadores | Pasa en Chromium, Firefox y WebKit |
+
+<details>
+<summary>Solución</summary>
+
+```tsx
+// component-tests/src/components/RatingStars.tsx
+export interface RatingStarsProps {
+  label: string;
+  value: number;
+  max?: number;
+  onRate: (value: number) => void;
+}
+
+export function RatingStars({ label, value, max = 5, onRate }: RatingStarsProps) {
+  return (
+    <div role="radiogroup" aria-label={label}>
+      {Array.from({ length: max }, (_, index) => {
+        const star = index + 1;
+        return (
+          <button key={star} type="button" role="radio" aria-checked={star === value} aria-label={`${star} de ${max}`} onClick={() => onRate(star)}>
+            {star <= value ? '★' : '☆'}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+```
+
+```tsx
+// component-tests/src/components/RatingStars.spec.tsx
+import { expect, test } from '@playwright/experimental-ct-react';
+import { RatingStars } from './RatingStars.tsx';
+
+test('marca el valor actual y reporta la calificación elegida', async ({ mount }) => {
+  const rated: number[] = [];
+  const component = await mount(<RatingStars label="Calificación" value={2} onRate={(value) => rated.push(value)} />);
+
+  const stars = component.getByRole('radio');
+  await expect(stars).toHaveCount(5);
+  await expect(component.getByRole('radio', { name: '2 de 5' })).toBeChecked();
+  await expect(component.getByRole('radio', { checked: true })).toHaveCount(1);
+
+  await component.getByRole('radio', { name: '4 de 5' }).click();
+  expect(rated).toEqual([4]);
+});
+
+test('el componente es controlado: se actualiza solo cuando cambia la prop value', async ({ mount }) => {
+  const component = await mount(<RatingStars label="Calificación" value={1} onRate={() => {}} />);
+  await component.getByRole('radio', { name: '5 de 5' }).click();
+  // Sin nuevo value, la selección no cambia: el estado vive en el padre.
+  await expect(component.getByRole('radio', { name: '1 de 5' })).toBeChecked();
+
+  await component.update(<RatingStars label="Calificación" value={5} onRate={() => {}} />);
+  await expect(component.getByRole('radio', { name: '5 de 5' })).toBeChecked();
+  await expect(component).toHaveText('★★★★★');
+});
+```
+
+Los 2 tests pasan en los tres navegadores. Usar `role="radio"` con `aria-checked` permite localizar por accesibilidad (`getByRole('radio', { checked: true })`) y, de paso, hace el componente usable con un lector de pantalla. El segundo test prueba una propiedad de diseño: en un componente **controlado**, el estado vive en el padre, y el clic solo informa.
+
+</details>
+
+#### Ejercicio 4 (intermedio): mTLS contra un servidor propio
+
+Crea una autoridad certificadora de pruebas, un certificado de servidor para `localhost` y uno de cliente firmados por ella. Levanta un servidor HTTPS que **exija** el certificado de cliente y responda con el nombre del cliente. Verifica que:
+
+1. Con el certificado en PEM, la página muestra `Bienvenido, qa-bot`.
+2. Con el mismo cliente empaquetado en un `.pfx` moderno, también.
+3. Sin certificado, `page.goto()` falla con un error de red.
+
+<details>
+<summary>Solución</summary>
+
+```bash
+#!/usr/bin/env bash
+# scripts/generate-test-certs.sh
+# Crea una CA de pruebas, un certificado de servidor para localhost y uno de cliente firmados por ella.
+set -euo pipefail
+DIR="${1:-certs/local}"
+mkdir -p "$DIR" && cd "$DIR"
+
+# 1. Autoridad certificadora (CA) de pruebas
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=QA Test CA" -keyout ca.key -out ca.crt 2>/dev/null
+
+# 2. Servidor: localhost, con el nombre en subjectAltName (los navegadores ignoran el CN)
+openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr 2>/dev/null
+printf "subjectAltName=DNS:localhost,IP:127.0.0.1\n" > server.ext
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile server.ext -out server.crt 2>/dev/null
+
+# 3. Cliente: la identidad que presentará Playwright
+openssl req -newkey rsa:2048 -nodes -subj "/CN=qa-bot/O=Banco Ejemplo" -keyout client.key -out client.csr 2>/dev/null
+printf "extendedKeyUsage=clientAuth\n" > client.ext
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile client.ext -out client.crt 2>/dev/null
+
+# 4. El mismo cliente empaquetado en .pfx con algoritmos modernos (AES-256), que Node.js sí acepta
+openssl pkcs12 -export -in client.crt -inkey client.key -out client.pfx -passout pass:qa-secret \
+  -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256 2>/dev/null
+
+ls
+```
+
+```ts
+// support/mtls-server.ts
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:https';
+import type { AddressInfo } from 'node:net';
+import type { TLSSocket } from 'node:tls';
+
+export interface MtlsServer {
+  url: string;
+  close(): Promise<void>;
+}
+
+// Servidor HTTPS que EXIGE un certificado de cliente firmado por la CA de pruebas.
+export async function startMtlsServer(certsDir: string): Promise<MtlsServer> {
+  const server = createServer(
+    {
+      key: readFileSync(`${certsDir}/server.key`),
+      cert: readFileSync(`${certsDir}/server.crt`),
+      ca: readFileSync(`${certsDir}/ca.crt`),
+      requestCert: true, // pide certificado durante el handshake
+      rejectUnauthorized: true, // y corta la conexión si no llega uno válido
+    },
+    (request, response) => {
+      const peer = (request.socket as TLSSocket).getPeerCertificate();
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<h1>Bienvenido, ${peer.subject.CN}</h1><p>Organización: ${peer.subject.O}</p>`);
+    },
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `https://localhost:${port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+  };
+}
+```
+
+```ts
+// tests/modulo-10b/mtls-local.spec.ts
+import { expect, test as base } from '@playwright/test';
+import { startMtlsServer, type MtlsServer } from '../../support/mtls-server.ts';
+
+const CERTS = 'certs/local';
+
+const test = base.extend<object, { mtls: MtlsServer }>({
+  mtls: [
+    async ({}, use) => {
+      const server = await startMtlsServer(CERTS);
+      await use(server);
+      await server.close();
+    },
+    { scope: 'worker' },
+  ],
+});
+
+// El certificado del SERVIDOR lo firmó una CA que el navegador no conoce: se ignora solo en pruebas.
+test.use({ ignoreHTTPSErrors: true });
+
+test('con certificado PEM el servidor identifica al cliente', async ({ browser, mtls }) => {
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    clientCertificates: [{ origin: mtls.url, certPath: `${CERTS}/client.crt`, keyPath: `${CERTS}/client.key` }],
+  });
+  const page = await context.newPage();
+  await page.goto(mtls.url);
+  await expect(page.getByRole('heading')).toHaveText('Bienvenido, qa-bot');
+  await expect(page.getByText('Organización: Banco Ejemplo')).toBeVisible();
+  await context.close();
+});
+
+test('el .pfx moderno funciona igual', async ({ browser, mtls }) => {
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    clientCertificates: [{ origin: mtls.url, pfxPath: `${CERTS}/client.pfx`, passphrase: 'qa-secret' }],
+  });
+  const page = await context.newPage();
+  await page.goto(mtls.url);
+  await expect(page.getByRole('heading')).toHaveText('Bienvenido, qa-bot');
+  await context.close();
+});
+
+test('sin certificado el handshake se corta', async ({ page, mtls }) => {
+  await expect(page.goto(mtls.url)).rejects.toThrow(/net::ERR_/);
+});
+```
+
+Los 3 tests pasan, y 30 de 30 con `--repeat-each=10`: a diferencia de badssl.com, este servidor no depende de nadie. Detalles importantes:
+
+- **`subjectAltName` en el certificado del servidor.** Los navegadores ignoran el `CN` para validar el nombre del host.
+- **`ignoreHTTPSErrors: true`** acepta el certificado del **servidor**, firmado por una CA que el navegador no conoce. No desactiva mTLS: el servidor sigue exigiendo el certificado del **cliente**.
+- **`rejectUnauthorized: true`** en el servidor corta el handshake sin certificado válido, por eso el tercer test espera un `net::ERR_…` en `page.goto()`, no un código HTTP.
+- **El `.pfx` usa AES-256** (`-keypbe AES-256-CBC -certpbe AES-256-CBC`): con los algoritmos por defecto de algunas versiones de OpenSSL o LibreSSL, el `.pfx` sale con cifrados heredados y Node.js lo rechaza, como el de badssl.
+
+</details>
+
+#### Ejercicio 5 (reto): un monitor de Test SLA
+
+Implementa un monitor que mida **cada** test sin que el test lo pida, compare su duración con un presupuesto y alerte al final de la ejecución:
+
+1. Una fixture **automática** (`auto: true`) que mida la duración de cada test.
+2. El presupuesto se declara con una anotación `{ type: 'sla', description: '<ms>' }`; sin anotación, se aplica uno por defecto de 5 000 ms.
+3. Si un test lo excede, deja una anotación `sla-breach` y un adjunto JSON en el reporte.
+4. Un reporter emite **una sola alerta** al final con todos los incumplimientos.
+
+**Criterios de verificación:**
+
+| Test | Presupuesto | Duración | Resultado |
+|---|---|---|---|
+| Sin anotación | 5 000 ms | instantáneo | Sin alerta |
+| Espera 50 ms | 1 000 ms | ~50 ms | Sin alerta |
+| Espera 300 ms | 100 ms | ~300 ms | Aparece en la alerta final |
+
+Los tres tests deben **pasar**: el SLA alerta, no hace fallar el test.
+
+<details>
+<summary>Solución</summary>
+
+```ts
+// fixtures/sla.ts
+import { test as base } from '@playwright/test';
+
+export const DEFAULT_SLA_MS = 5_000;
+
+export interface SlaBreach {
+  title: string;
+  budgetMs: number;
+  durationMs: number;
+}
+
+// Presupuesto del test: anotación { type: 'sla', description: '<milisegundos>' } o el valor por defecto.
+function budgetOf(annotations: { type: string; description?: string }[]): number {
+  const declared = annotations.find((annotation) => annotation.type === 'sla')?.description;
+  const parsed = declared === undefined ? Number.NaN : Number(declared);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SLA_MS;
+}
+
+// Fixture automática: mide CADA test sin que el test la pida.
+export const test = base.extend<{ slaMonitor: void }>({
+  slaMonitor: [
+    async ({}, use, testInfo) => {
+      const start = performance.now();
+      await use();
+      const durationMs = Math.round(performance.now() - start);
+      const budgetMs = budgetOf(testInfo.annotations);
+      if (durationMs > budgetMs) {
+        const breach: SlaBreach = { title: testInfo.title, budgetMs, durationMs };
+        // Queda en el reporte (anotación + adjunto) y lo lee el reporter de alertas.
+        testInfo.annotations.push({ type: 'sla-breach', description: `${durationMs} ms > ${budgetMs} ms` });
+        await testInfo.attach('sla-breach', { body: JSON.stringify(breach), contentType: 'application/json' });
+      }
+    },
+    { auto: true },
+  ],
+});
+
+export { expect } from '@playwright/test';
+```
+
+```ts
+// reporters/sla-alert-reporter.ts
+import type { FullResult, Reporter, TestCase, TestResult } from '@playwright/test/reporter';
+
+// Reúne las violaciones de SLA de toda la ejecución y emite UNA alerta al final.
+export default class SlaAlertReporter implements Reporter {
+  readonly #breaches: string[] = [];
+
+  onTestEnd(test: TestCase, result: TestResult): void {
+    const breach = result.annotations.find((annotation) => annotation.type === 'sla-breach');
+    if (breach) this.#breaches.push(`${test.title}: ${breach.description ?? ''}`);
+  }
+
+  onEnd(_result: FullResult): void {
+    if (this.#breaches.length === 0) {
+      console.log('SLA: todos los tests dentro de su presupuesto');
+      return;
+    }
+    console.log(`ALERTA SLA: ${this.#breaches.length} test(s) excedieron su presupuesto`);
+    for (const line of this.#breaches) console.log(`  - ${line}`);
+  }
+}
+```
+
+```ts
+// tests/modulo-10b/exercise-5.spec.ts
+import { expect, test } from '../../fixtures/sla.ts';
+
+test('dentro del presupuesto por defecto', () => {
+  expect([1, 2, 3]).toHaveLength(3);
+});
+
+test('presupuesto estricto que se cumple', { annotation: { type: 'sla', description: '1000' } }, async () => {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+});
+
+test('presupuesto estricto que se excede', { annotation: { type: 'sla', description: '100' } }, async () => {
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+```
+
+Salida real de `npx playwright test tests/modulo-10b/exercise-5.spec.ts --reporter=./reporters/sla-alert-reporter.ts,dot` (los milisegundos varían en cada ejecución):
+
+```text
+ALERTA SLA: 1 test(s) excedieron su presupuesto
+  - presupuesto estricto que se excede: 303 ms > 100 ms
+```
+
+Decisiones de diseño:
+
+- **Medir alrededor de `use()`.** Todo lo que pasa entre el inicio y el final de `use()` es el test (más las fixtures que dependen de esta). Como es automática, ningún test puede "olvidarse" de declararla.
+- **La anotación es el canal.** La fixture escribe la anotación, y el reporter la lee en `onTestEnd`. Así la fixture no necesita saber cómo se alerta: mañana el reporter puede publicar en Slack sin tocar los tests.
+- **Alertar, no fallar.** Un SLA que hace fallar tests convierte cada pico de lentitud del entorno en un falso rojo. El incumplimiento queda registrado y se trata como tendencia (sección 10B.5).
+
+</details>
+
+---
+
 ## Módulo 11: Pruebas de regresión visual y accesibilidad
 
 Las aserciones funcionales responden "¿la página **hace** lo correcto?". Este módulo responde otras dos preguntas que los usuarios notan de inmediato: "¿la página **se ve** igual que ayer?" y "¿la página la **puede usar** cualquier persona, incluida una que navega con lector de pantalla o con teclado?".
@@ -8935,6 +10539,11 @@ La estructura de carpetas que construirás en este módulo es la de un framework
 ├── fixtures/        # test.extend: el contrato entre tests y framework
 ├── pages/           # Page Objects
 │   └── components/  # Componentes reutilizables (header, tarjeta de producto)
+├── pom/             # Arquitectura de nivel Staff (secciones 13.8 a 13.13)
+│   ├── auth/        # Estrategias de autenticación
+│   ├── components/  # BaseComponent, header, tabla, modal
+│   └── pages/       # Páginas como estados de una máquina de estados
+├── reporters/       # Reporter del orden de fixtures (sección 13.12)
 ├── utils/           # Helpers Execute-Around
 └── tests/
 ```
@@ -10144,6 +11753,1308 @@ Lee la salida con el grafo al lado:
 Fixtures "a" -> "b" -> "a" form a dependency cycle: tests/probe/cycle.spec.ts:2:19 -> tests/probe/cycle.spec.ts:2:19 -> tests/probe/cycle.spec.ts:2:19
 ```
 
+### 13.8 Responsabilidad única y Component Object Model
+
+Las secciones 13.2 a 13.7 presentaron los patrones. De aquí a la 13.13 los llevamos al nivel que exige una suite corporativa de miles de tests, mantenida por varios equipos durante años. Todo el código vive en una carpeta propia, `pom/`, para no tocar los Page Objects de `pages/` que el Módulo 14 reutiliza desde Cucumber.
+
+#### Por qué un "God Page Object" es un antipatrón
+
+**Concepto.** Un **God Page Object** es una clase que lo sabe todo de una pantalla: sus decenas de localizadores, el menú, la tabla, los modales, los datos de prueba y hasta las aserciones. Empieza siendo cómodo y termina siendo el archivo que nadie quiere tocar.
+
+El **principio de responsabilidad única** (SRP, por sus siglas en inglés) dice que una clase debe tener **un solo motivo para cambiar**. Aplicado a la automatización:
+
+| Motivo de cambio | Dónde debe vivir |
+|---|---|
+| Cambió el HTML del menú lateral | Solo en el componente del menú |
+| Cambió la paginación de una tabla | Solo en el componente de tabla |
+| Cambió el flujo de compra (otro paso intermedio) | Solo en las transiciones entre páginas |
+| Cambió una regla de negocio (el envío ahora es gratis) | Solo en los tests que la verifican |
+| Cambió el usuario de pruebas | Solo en los datos de prueba |
+
+Un God Page Object mezcla los cinco motivos en un mismo archivo. Las consecuencias son medibles:
+
+- **Conflictos de merge constantes:** cada equipo que toca la pantalla edita la misma clase.
+- **Duplicación:** el menú aparece en 20 páginas, así que sus localizadores se copian 20 veces (o se heredan de una clase base que crece sin control).
+- **Fragilidad:** un cambio en el menú obliga a revisar todas las páginas que lo copiaron.
+- **Tests opacos:** si la clase hace aserciones, un fallo dentro de `buyBackpack()` no dice qué regla de negocio se rompió.
+
+**Bajo el capó.** La solución es la **composición**: en lugar de heredar o copiar, una página **contiene** componentes. El **Component Object Model** (COM) modela cada parte reutilizable de la interfaz (un header, una tabla, un modal) como un objeto que recibe un `Locator` **raíz** y busca todo dentro de ella. Como un `Locator` es perezoso (Módulo 4), crear un componente no toca el navegador: solo guarda la receta para encontrar sus elementos.
+
+#### `BaseComponent`
+
+```ts
+// pom/components/base-component.ts
+import type { Locator, Page } from '@playwright/test';
+
+// Un componente es una parte de la página con una sola responsabilidad.
+// Todo lo que busca lo busca DENTRO de su raíz; la Page solo se usa para lo que es global
+// (teclado, diálogos del navegador, navegación).
+export abstract class BaseComponent {
+  readonly page: Page;
+  readonly root: Locator;
+
+  constructor(page: Page, root: Locator) {
+    this.page = page;
+    this.root = root;
+  }
+
+  async waitUntilVisible(): Promise<void> {
+    await this.root.waitFor({ state: 'visible' });
+  }
+
+  async waitUntilHidden(): Promise<void> {
+    await this.root.waitFor({ state: 'hidden' });
+  }
+}
+```
+
+El componente recibe **dos** cosas: la raíz (`root`), que delimita su mundo, y la `Page`, solo para lo que no pertenece a ningún elemento: el teclado global, la navegación o los diálogos del navegador.
+
+#### `HeaderNavComponent`: el menú de Sauce Demo
+
+```ts
+// pom/components/header-nav-component.ts
+import type { Locator, Page } from '@playwright/test';
+import { BaseComponent } from './base-component.ts';
+
+export type MenuOption = 'All Items' | 'Dynamic Catalog' | 'Logout' | 'Reset App State';
+
+// Header de Sauce Demo: menú lateral y carrito. NO sabe a qué página lleva cada opción:
+// eso lo decide la página que lo contiene (sección 13.9).
+export class HeaderNavComponent extends BaseComponent {
+  readonly menuButton: Locator;
+  readonly closeMenuButton: Locator;
+  readonly menu: Locator;
+  readonly cartLink: Locator;
+  readonly cartBadge: Locator;
+
+  constructor(page: Page, root: Locator) {
+    super(page, root);
+    this.menuButton = root.getByRole('button', { name: 'Open Menu' });
+    this.closeMenuButton = root.getByRole('button', { name: 'Close Menu' });
+    this.menu = root.getByRole('navigation');
+    this.cartLink = root.getByTestId('shopping-cart-link');
+    this.cartBadge = root.getByTestId('shopping-cart-badge');
+  }
+
+  async openMenu(): Promise<void> {
+    await this.menuButton.click();
+    // El menú entra con una animación: mientras tiene aria-hidden, getByRole no lo encuentra.
+    await this.menu.waitFor({ state: 'visible' });
+  }
+
+  async choose(option: MenuOption): Promise<void> {
+    await this.openMenu();
+    await this.menu.getByRole('button', { name: option, exact: true }).click();
+  }
+
+  async openCart(): Promise<void> {
+    await this.cartLink.click();
+  }
+
+  // Lectura sin espera: el badge no existe con el carrito vacío.
+  async cartCount(): Promise<number> {
+    if ((await this.cartBadge.count()) === 0) return 0;
+    return Number(await this.cartBadge.textContent());
+  }
+}
+```
+
+Dos detalles reales de Sauce Demo que el componente encapsula para que ningún test tenga que conocerlos:
+
+- **El menú está dentro del header, pero oculto con `aria-hidden` hasta que termina su animación.** Mientras tanto, `getByRole('navigation')` no lo encuentra: los localizadores por rol ignoran los elementos ocultos al árbol de accesibilidad. Por eso `openMenu()` espera a que el menú sea visible antes de devolver el control.
+- **Las opciones del menú son botones, no enlaces** (salvo "About"), y hoy hay una opción nueva, "Dynamic Catalog". El tipo `MenuOption` documenta las opciones válidas, y el compilador rechaza cualquier otra.
+
+Fíjate en lo que el componente **no** hace: `choose('Logout')` hace clic, pero no sabe que el logout lleva a la página de login. Esa decisión pertenece a la página (sección 13.9), porque el mismo header podría llevar a destinos distintos en otra aplicación.
+
+#### `DataTableComponent`: ordenar, filtrar y paginar
+
+Para una tabla con todas las capacidades usamos la demo oficial de **DataTables** (`datatables.net`): 57 empleados, búsqueda, orden por columna, paginación y tamaño de página. Es una tabla **accesible**: su buscador es un `searchbox`, cada encabezado ordenable tiene un botón con nombre ("Age: Activate to sort") y el atributo `aria-sort`, y el texto "Showing 1 to 10 of 57 entries" vive en una región `status`.
+
+> **Nota:** demoqa Web Tables también tiene búsqueda y paginación, pero hoy sus encabezados **no ordenan**: lo comprobamos haciendo clic en "Age" una y dos veces, y el orden de las filas no cambió. Por eso el ordenamiento se demuestra sobre DataTables.
+
+Antes de diseñar el componente, dos hallazgos de la investigación que definen su diseño:
+
+1. **El ciclo de orden es ascendente → descendente → sin orden.** Un tercer clic quita el orden por completo.
+2. **El redibujado es asíncrono.** Si lees `aria-sort` justo después del clic, obtienes el valor **anterior**. La primera versión de nuestra prueba "demostraba" que el primer clic no ordenaba; en realidad estaba leyendo un estado viejo, la misma trampa del Módulo 5.
+
+De ahí el principio que rige todo el componente: **cada acción espera su postcondición observable**, nunca un tiempo fijo ni un número de clics.
+
+| Acción | Postcondición que espera |
+|---|---|
+| `search(term)` | Todas las filas visibles contienen el término (o la tabla quedó vacía) |
+| `sortBy(column, direction)` | `aria-sort` de la columna llega al valor pedido |
+| `nextPage()`, `previousPage()`, `setPageSize(n)` | El texto de estado cambia respecto del anterior |
+
+```ts
+// pom/components/data-table-component.ts
+import { expect, type Locator, type Page } from '@playwright/test';
+import { BaseComponent } from './base-component.ts';
+
+// Los controles de una tabla varían entre aplicaciones: la PÁGINA los localiza y se los entrega.
+// El componente solo sabe operar una tabla, no dónde vive cada botón en cada sitio.
+export interface TableControls {
+  search?: Locator;
+  status?: Locator; // texto que cambia con cada redibujado, p. ej. "Showing 1 to 10 of 57 entries"
+  nextPage?: Locator;
+  previousPage?: Locator;
+  pageSize?: Locator; // un <select>
+}
+
+export type SortDirection = 'ascending' | 'descending';
+export type TableRow = Readonly<Record<string, string>>;
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export class DataTableComponent extends BaseComponent {
+  readonly table: Locator;
+  readonly #controls: TableControls;
+
+  constructor(page: Page, root: Locator, controls: TableControls = {}) {
+    super(page, root);
+    this.table = root.getByRole('table');
+    this.#controls = controls;
+  }
+
+  // Solo el <thead>: algunas tablas repiten los encabezados en el <tfoot>.
+  #header(column: string): Locator {
+    return this.table.locator('thead').getByRole('columnheader', { name: new RegExp(`^${escapeRegExp(column)}\\b`) });
+  }
+
+  #control(name: keyof TableControls): Locator {
+    const control = this.#controls[name];
+    if (control === undefined) throw new Error(`Esta tabla no tiene el control "${name}"`);
+    return control;
+  }
+
+  async headers(): Promise<string[]> {
+    return (await this.table.locator('thead th').allTextContents()).map((text) => text.trim());
+  }
+
+  // Filas de la página actual como objetos { encabezado: valor }.
+  // Las filas especiales ("No matching records found") tienen otra cantidad de celdas y se descartan.
+  async rows(): Promise<TableRow[]> {
+    const headers = await this.headers();
+    const cells = await this.table
+      .locator('tbody tr')
+      .evaluateAll((rows) => rows.map((row) => [...row.querySelectorAll('td')].map((td) => td.textContent?.trim() ?? '')));
+    return cells
+      .filter((row) => row.length === headers.length)
+      .map((row) => Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ''])));
+  }
+
+  async column(name: string): Promise<string[]> {
+    return (await this.rows()).map((row) => row[name] ?? '');
+  }
+
+  // Postcondición observable: cada fila visible contiene el término (o la tabla quedó vacía).
+  async search(term: string): Promise<void> {
+    await this.#control('search').fill(term);
+    const needle = term.toLowerCase();
+    await expect
+      .poll(async () => (await this.rows()).every((row) => Object.values(row).join(' ').toLowerCase().includes(needle)), {
+        message: `sincronización: la tabla no aplicó el filtro "${term}"`,
+      })
+      .toBe(true);
+  }
+
+  // El ciclo de clics varía entre librerías (ascendente -> descendente -> sin orden en DataTables):
+  // se hace clic hasta que aria-sort tenga el valor pedido, esperando cada cambio de estado.
+  async sortBy(column: string, direction: SortDirection = 'ascending'): Promise<void> {
+    const header = this.#header(column);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = await header.getAttribute('aria-sort');
+      if (current === direction) return;
+      await header.click();
+      await expect
+        .poll(() => header.getAttribute('aria-sort'), { message: `sincronización: "${column}" no cambió de orden` })
+        .not.toBe(current);
+    }
+    throw new Error(`La columna "${column}" no llegó al orden ${direction} en 3 clics`);
+  }
+
+  async sortDirection(column: string): Promise<SortDirection | 'none'> {
+    const value = await this.#header(column).getAttribute('aria-sort');
+    return value === 'ascending' || value === 'descending' ? value : 'none';
+  }
+
+  async hasNextPage(): Promise<boolean> {
+    const next = this.#control('nextPage');
+    // Los enlaces de paginación se deshabilitan con aria-disabled, los botones con disabled.
+    return (await next.getAttribute('aria-disabled')) !== 'true' && (await next.isEnabled());
+  }
+
+  async nextPage(): Promise<void> {
+    await this.#redrawAfter(() => this.#control('nextPage').click());
+  }
+
+  async previousPage(): Promise<void> {
+    await this.#redrawAfter(() => this.#control('previousPage').click());
+  }
+
+  async setPageSize(size: number): Promise<void> {
+    await this.#redrawAfter(async () => {
+      await this.#control('pageSize').selectOption(String(size));
+    });
+  }
+
+  async statusText(): Promise<string> {
+    return ((await this.#control('status').textContent()) ?? '').trim();
+  }
+
+  // Postcondición de paginar: el texto de estado cambia.
+  async #redrawAfter(action: () => Promise<void>): Promise<void> {
+    const status = this.#control('status');
+    const before = await status.textContent();
+    await action();
+    await expect.poll(() => status.textContent(), { message: 'sincronización: la tabla no se redibujó' }).not.toBe(before);
+  }
+}
+```
+
+Decisiones de diseño que vale la pena estudiar:
+
+- **`TableControls` desacopla la tabla de su HTML.** Cada librería pone el buscador y la paginación en lugares distintos. El componente no los busca: la **página** se los entrega ya localizados. Así el mismo componente opera la tabla de DataTables y la de demoqa (sección siguiente), cada una con sus controles.
+- **Encabezados solo del `<thead>`.** DataTables repite los encabezados en el `<tfoot>`, y un `getByRole('columnheader', { name: 'Age' })` sin acotar viola el strict mode con 2 coincidencias. Lo comprobamos.
+- **`rows()` descarta las filas especiales.** Una búsqueda sin resultados deja una fila "No matching records found" con una sola celda; como no tiene la misma cantidad de celdas que encabezados, no se confunde con un dato.
+- **`expect.poll` como sincronización, no como aserción.** El mensaje empieza con "sincronización:" para que, si alguna vez falla, el reporte deje claro que la tabla no respondió, no que una regla de negocio se rompió. La sección 13.13 convierte esta distinción en una regla de ESLint.
+
+#### `ModalComponent`: un diálogo genérico y su especialización
+
+```ts
+// pom/components/modal-component.ts
+import type { Locator, Page } from '@playwright/test';
+import { BaseComponent } from './base-component.ts';
+
+// Un diálogo modal genérico: abrir lo decide quien lo dispara; el modal sabe esperar, cerrarse y descartarse.
+export class ModalComponent extends BaseComponent {
+  readonly closeButton: Locator;
+
+  constructor(page: Page, root: Locator) {
+    super(page, root);
+    this.closeButton = root.getByRole('button', { name: 'Close' });
+  }
+
+  async close(): Promise<void> {
+    await this.closeButton.click();
+    await this.waitUntilHidden();
+  }
+
+  // Escape es global: por eso el componente recibe también la Page.
+  async dismissWithEscape(): Promise<void> {
+    await this.page.keyboard.press('Escape');
+    await this.waitUntilHidden();
+  }
+}
+
+export interface EmployeeRecord {
+  firstName: string;
+  lastName: string;
+  email: string;
+  age: number;
+  salary: number;
+  department: string;
+}
+
+// Especialización: el formulario "Registration Form" de demoqa Web Tables.
+export class RegistrationFormModal extends ModalComponent {
+  readonly firstName: Locator;
+  readonly lastName: Locator;
+  readonly email: Locator;
+  readonly age: Locator;
+  readonly salary: Locator;
+  readonly department: Locator;
+  readonly submitButton: Locator;
+
+  constructor(page: Page, root: Locator) {
+    super(page, root);
+    this.firstName = root.getByRole('textbox', { name: 'First Name' });
+    this.lastName = root.getByRole('textbox', { name: 'Last Name' });
+    this.email = root.getByPlaceholder('name@example.com');
+    this.age = root.getByRole('textbox', { name: 'Age' });
+    this.salary = root.getByRole('textbox', { name: 'Salary' });
+    this.department = root.getByRole('textbox', { name: 'Department' });
+    this.submitButton = root.getByRole('button', { name: 'Submit' });
+  }
+
+  async fill(record: Partial<EmployeeRecord>): Promise<void> {
+    if (record.firstName !== undefined) await this.firstName.fill(record.firstName);
+    if (record.lastName !== undefined) await this.lastName.fill(record.lastName);
+    if (record.email !== undefined) await this.email.fill(record.email);
+    if (record.age !== undefined) await this.age.fill(String(record.age));
+    if (record.salary !== undefined) await this.salary.fill(String(record.salary));
+    if (record.department !== undefined) await this.department.fill(record.department);
+  }
+
+  // Rama feliz: el formulario se acepta y el modal se cierra.
+  async submit(record: EmployeeRecord): Promise<void> {
+    await this.fill(record);
+    await this.submitButton.click();
+    await this.waitUntilHidden();
+  }
+
+  // Rama de validación: el modal SIGUE abierto. Devuelve los campos inválidos según el navegador.
+  async submitExpectingInvalid(record: Partial<EmployeeRecord>): Promise<string[]> {
+    await this.fill(record);
+    await this.submitButton.click();
+    await this.root.locator('form.was-validated').waitFor();
+    return this.root.locator('input:invalid').evaluateAll((inputs) => inputs.map((input) => input.id));
+  }
+}
+```
+
+`RegistrationFormModal` **extiende** `ModalComponent`: hereda cerrar y descartar, y agrega solo lo propio de ese formulario. La herencia es correcta aquí porque la relación es "un formulario de registro **es un** modal". Entre una página y sus componentes, en cambio, la relación es "una página **tiene** una tabla", y eso se resuelve con composición.
+
+El modal también tiene dos ramas, como cualquier transición (sección 13.9). Con datos válidos se cierra. Con datos inválidos **se queda abierto**: demoqa agrega la clase `was-validated` al formulario y el navegador marca cada campo con `:invalid`. `submitExpectingInvalid` espera esa señal y devuelve los campos inválidos.
+
+#### La página como orquestadora
+
+Una página no acumula selectores dispersos: **agrega** componentes y **delega** en ellos.
+
+```ts
+// pom/pages/employees-page.ts
+import type { Locator, Page } from '@playwright/test';
+import { DataTableComponent } from '../components/data-table-component.ts';
+import { BasePage } from './base-page.ts';
+
+// Demo oficial de DataTables: 57 empleados con búsqueda, orden y paginación.
+export class EmployeesPage extends BasePage {
+  protected readonly path = 'https://datatables.net/examples/basic_init/zero_configuration.html';
+  readonly loadedMarker: Locator;
+  readonly employees: DataTableComponent;
+
+  constructor(page: Page) {
+    super(page);
+    const wrapper = page.locator('#example_wrapper');
+    const pagination = wrapper.getByRole('navigation', { name: 'pagination' });
+    const status = wrapper.getByRole('status');
+    // La región de estado la crea DataTables al inicializarse: es la señal de "tabla lista".
+    this.loadedMarker = status;
+    this.employees = new DataTableComponent(page, wrapper, {
+      search: wrapper.getByRole('searchbox', { name: 'Search:' }),
+      status,
+      nextPage: pagination.getByRole('link', { name: 'Next' }),
+      previousPage: pagination.getByRole('link', { name: 'Previous' }),
+      pageSize: wrapper.getByRole('combobox', { name: 'entries per page' }),
+    });
+  }
+}
+```
+
+```ts
+// pom/pages/web-tables-page.ts
+import type { Locator, Page } from '@playwright/test';
+import { DataTableComponent } from '../components/data-table-component.ts';
+import { RegistrationFormModal, type EmployeeRecord } from '../components/modal-component.ts';
+import { BasePage } from './base-page.ts';
+
+// Agregación: la página ORQUESTA una tabla y un modal; cada uno conserva sus propios localizadores.
+export class WebTablesPage extends BasePage {
+  protected readonly path = 'https://demoqa.com/webtables';
+  readonly loadedMarker: Locator;
+  readonly addButton: Locator;
+  readonly records: DataTableComponent;
+  readonly registrationForm: RegistrationFormModal;
+
+  constructor(page: Page) {
+    super(page);
+    this.loadedMarker = page.getByRole('heading', { name: 'Web Tables', level: 1 });
+    this.addButton = page.getByRole('button', { name: 'Add' });
+    this.records = new DataTableComponent(page, page.locator('body'), {
+      search: page.getByRole('textbox', { name: 'Type to search' }),
+    });
+    this.registrationForm = new RegistrationFormModal(page, page.getByRole('dialog'));
+  }
+
+  async openRegistrationForm(): Promise<RegistrationFormModal> {
+    await this.addButton.click();
+    await this.registrationForm.waitUntilVisible();
+    return this.registrationForm;
+  }
+
+  // Flujo completo delegado: abrir modal -> enviar -> volver a la tabla.
+  async addEmployee(record: EmployeeRecord): Promise<this> {
+    const form = await this.openRegistrationForm();
+    await form.submit(record);
+    return this;
+  }
+}
+```
+
+`WebTablesPage` compone una tabla y un modal, y su método `addEmployee` orquesta el flujo entre ambos (abrir, enviar, volver) sin repetir un solo localizador de ninguno de los dos. `EmployeesPage` es casi solo configuración: localiza los controles de DataTables y se los entrega al componente.
+
+```ts
+// tests/modulo-13/staff/components.spec.ts
+import { expect, test } from '../../../pom/fixtures.ts';
+
+test.describe('DataTableComponent sobre la demo de DataTables', () => {
+  test('filtra, ordena y pagina', async ({ pages }) => {
+    const { employees } = await pages.get('employees').open();
+
+    await employees.search('London');
+    expect(await employees.statusText()).toBe('Showing 1 to 10 of 12 entries (filtered from 57 total entries)');
+    expect(new Set(await employees.column('Office'))).toEqual(new Set(['London']));
+
+    await employees.search('');
+    await employees.sortBy('Age', 'descending');
+    const ages = (await employees.column('Age')).map(Number);
+    expect(ages).toEqual(ages.toSorted((a, b) => b - a));
+    expect(await employees.sortDirection('Age')).toBe('descending');
+
+    await employees.nextPage();
+    expect(await employees.statusText()).toBe('Showing 11 to 20 of 57 entries');
+    await employees.setPageSize(25);
+    expect(await employees.rows()).toHaveLength(25);
+  });
+
+  test('una búsqueda sin coincidencias deja la tabla vacía', async ({ pages }) => {
+    const { employees } = await pages.get('employees').open();
+    await employees.search('zzzz');
+    expect(await employees.rows()).toEqual([]);
+    expect(await employees.hasNextPage()).toBe(false);
+  });
+});
+
+test.describe('ModalComponent sobre demoqa Web Tables', () => {
+  test('la página orquesta modal y tabla para registrar un empleado', async ({ pages }) => {
+    const webTables = await pages.get('webTables').open();
+    const record = { firstName: 'Lucía', lastName: 'Méndez', email: 'lucia.mendez@example.com', age: 34, salary: 54000, department: 'QA' };
+
+    await webTables.addEmployee(record);
+    await webTables.records.search(record.email);
+
+    expect(await webTables.records.rows()).toEqual([
+      expect.objectContaining({ 'First Name': 'Lucía', 'Last Name': 'Méndez', Age: '34', Department: 'QA' }),
+    ]);
+  });
+
+  test('con datos inválidos el modal se queda abierto', async ({ pages }) => {
+    const webTables = await pages.get('webTables').open();
+    const form = await webTables.openRegistrationForm();
+
+    const invalid = await form.submitExpectingInvalid({ firstName: 'Ana', email: 'no-es-un-correo' });
+
+    expect(invalid).toEqual(['lastName', 'userEmail', 'age', 'salary', 'department']);
+    await expect(form.root).toBeVisible();
+    await form.dismissWithEscape();
+    await expect(form.root).toBeHidden();
+  });
+});
+
+test('HeaderNavComponent: la página delega el logout y llega al login', async ({ inventoryPage }) => {
+  await inventoryPage.addToCart('Sauce Labs Backpack');
+  expect(await inventoryPage.header.cartCount()).toBe(1);
+
+  const login = await inventoryPage.logout();
+  await expect(login.loginButton).toBeVisible();
+});
+```
+
+Los 5 tests pasan contra los tres sitios. Observa el test de la tabla: no hay ni una espera explícita, ningún selector y ninguna lógica de paginación. El test **solo describe comportamiento** y verifica resultados.
+
+**Caso de uso para SDET.** Tu empresa tiene 40 pantallas con tablas de la misma librería. Con un `DataTableComponent`, el día que la librería cambie su paginación, de botones a enlaces por ejemplo, corriges **un** archivo y los 40 grupos de tests siguen funcionando.
+
+### 13.9 Navegación como máquina de estados
+
+**Concepto.** Una **máquina de estados finita** es un modelo con un conjunto de estados y transiciones bien definidas entre ellos. Una aplicación web encaja perfectamente: cada página es un **estado** y cada acción que cambia de página es una **transición**.
+
+| Estado actual | Acción | Estado siguiente |
+|---|---|---|
+| Login | Credenciales válidas | Inventario |
+| Login | Usuario bloqueado | Login (con error) |
+| Inventario | Agregar al carrito | Inventario |
+| Inventario | Abrir carrito | Carrito |
+| Inventario | Logout | Login |
+| Carrito | Checkout | Datos de envío |
+| Datos de envío | Datos completos | Resumen |
+| Datos de envío | Falta un dato | Datos de envío (con error) |
+| Resumen | Finalizar | Compra completada |
+
+Modelar la navegación así tiene dos ventajas concretas:
+
+1. **El compilador conoce el flujo.** Si cada método devuelve el estado siguiente tipado (`Promise<CartPage>`), un test no puede llamar `checkout()` desde el inventario: no compila.
+2. **Cada transición se verifica.** Una transición solo termina cuando el estado destino **confirma** que llegó. Si el clic de "Checkout" no navega, el fallo aparece en esa línea, no tres pasos después en un localizador misterioso.
+
+**Bajo el capó.** La clave es que cada página declare su **marcador de carga** (`loadedMarker`): el elemento cuya visibilidad identifica el estado. `transitionTo` construye la página siguiente y espera su marcador antes de entregarla.
+
+```ts
+// pom/pages/base-page.ts
+import type { Locator, Page } from '@playwright/test';
+
+export type PageConstructor<T extends BasePage> = new (page: Page) => T;
+
+// Cada página es un ESTADO de la aplicación. loadedMarker es la señal que identifica ese estado:
+// si es visible, la aplicación está en esta página.
+export abstract class BasePage {
+  readonly page: Page;
+  protected abstract readonly path: string;
+  abstract readonly loadedMarker: Locator;
+
+  constructor(page: Page) {
+    this.page = page;
+  }
+
+  async waitUntilLoaded(): Promise<void> {
+    await this.loadedMarker.waitFor({ state: 'visible' });
+  }
+
+  // Entrada directa a un estado (deep link).
+  async open(): Promise<this> {
+    await this.page.goto(this.path, { waitUntil: 'domcontentloaded' });
+    await this.waitUntilLoaded();
+    return this;
+  }
+
+  // Transición verificada: la página destino solo se entrega cuando su marcador confirma que llegamos.
+  protected async transitionTo<T extends BasePage>(Next: PageConstructor<T>): Promise<T> {
+    const next = new Next(this.page);
+    await next.waitUntilLoaded();
+    return next;
+  }
+}
+```
+
+> **Nota:** `open()` navega con `waitUntil: 'domcontentloaded'` y después espera el marcador. El evento `load` espera también imágenes, anuncios e iframes de terceros, que en sitios como demoqa pueden tardar segundos y no indican nada útil. El marcador es la señal real de que la página está lista.
+
+#### Transiciones con bifurcación
+
+Una misma acción puede llevar a estados distintos: el login puede autenticar o rechazar. Hay tres formas de modelarlo, de la más explícita a la más cómoda:
+
+- **`attempt()` devuelve una unión discriminada** (Módulo 6 del manual de TypeScript). El test recibe `{ status: 'authenticated', page: InventoryPage }` o `{ status: 'rejected', page: LoginPage, message }`, y el compilador lo obliga a revisar `status` antes de usar `page`.
+- **`loginAs()`** es el atajo del camino feliz: devuelve `InventoryPage` o lanza un error que dice por qué falló.
+- **`loginExpectingRejection()`** es el atajo del camino de error: devuelve `this`, la misma página, porque el estado no cambia.
+
+```ts
+// pom/pages/login-page.ts
+import type { Locator, Page } from '@playwright/test';
+import type { Credentials } from '../../data/users.ts';
+import { BasePage } from './base-page.ts';
+import { InventoryPage } from './inventory-page.ts';
+
+// Resultado de una transición con bifurcación: el compilador obliga a revisar "status" antes de usar la página.
+export type LoginResult =
+  | { readonly status: 'authenticated'; readonly page: InventoryPage }
+  | { readonly status: 'rejected'; readonly page: LoginPage; readonly message: string };
+
+export class LoginPage extends BasePage {
+  protected readonly path = '/';
+  readonly loadedMarker: Locator;
+  readonly username: Locator;
+  readonly password: Locator;
+  readonly loginButton: Locator;
+  readonly errorMessage: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.username = page.getByPlaceholder('Username');
+    this.password = page.getByPlaceholder('Password');
+    this.loginButton = page.getByRole('button', { name: 'Login' });
+    this.errorMessage = page.getByTestId('error');
+    this.loadedMarker = this.loginButton;
+  }
+
+  async #submit(user: Credentials): Promise<void> {
+    await this.username.fill(user.username);
+    await this.password.fill(user.password);
+    await this.loginButton.click();
+  }
+
+  // Transición con dos destinos posibles. Se espera a CUALQUIERA de los dos estados con or():
+  // la rama la decide la aplicación, no un timeout.
+  async attempt(user: Credentials): Promise<LoginResult> {
+    await this.#submit(user);
+    const inventory = new InventoryPage(this.page);
+    await inventory.loadedMarker.or(this.errorMessage).waitFor();
+    if (await this.errorMessage.isVisible()) {
+      return { status: 'rejected', page: this, message: (await this.errorMessage.textContent()) ?? '' };
+    }
+    return { status: 'authenticated', page: inventory };
+  }
+
+  // Atajo para el camino feliz: si el login falla, el error dice por qué.
+  async loginAs(user: Credentials): Promise<InventoryPage> {
+    const result = await this.attempt(user);
+    if (result.status === 'rejected') throw new Error(`Login rechazado para ${user.username}: ${result.message}`);
+    return result.page;
+  }
+
+  // Atajo para el camino de error: la aplicación se queda en este estado.
+  async loginExpectingRejection(user: Credentials): Promise<this> {
+    await this.#submit(user);
+    await this.errorMessage.waitFor();
+    return this;
+  }
+}
+```
+
+**Bajo el capó: `locator.or()`.** `inventory.loadedMarker.or(this.errorMessage)` es un localizador que coincide con **cualquiera** de los dos. `waitFor()` sobre él termina en cuanto aparece el inventario **o** el mensaje de error, sin timeouts fijos ni carreras. La rama la decide la aplicación.
+
+El resto de los estados sigue el mismo patrón. Las acciones que no cambian de estado devuelven `this` para poder encadenarlas:
+
+```ts
+// pom/pages/inventory-page.ts
+import type { Locator, Page } from '@playwright/test';
+import { HeaderNavComponent } from '../components/header-nav-component.ts';
+import { BasePage } from './base-page.ts';
+import { CartPage } from './cart-page.ts';
+import { LoginPage } from './login-page.ts';
+
+export class InventoryPage extends BasePage {
+  protected readonly path = '/inventory.html';
+  readonly loadedMarker: Locator;
+  readonly header: HeaderNavComponent;
+  readonly items: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.loadedMarker = page.getByTestId('inventory-list');
+    this.header = new HeaderNavComponent(page, page.getByTestId('primary-header'));
+    this.items = page.getByTestId('inventory-item');
+  }
+
+  async productNames(): Promise<string[]> {
+    return this.items.getByTestId('inventory-item-name').allTextContents();
+  }
+
+  // Acción que NO cambia de estado: devuelve this para encadenar.
+  async addToCart(productName: string): Promise<this> {
+    await this.items.filter({ hasText: productName }).getByRole('button', { name: 'Add to cart' }).click();
+    return this;
+  }
+
+  // Delegación: el componente ejecuta el clic; la página decide a qué estado se llega.
+  async openCart(): Promise<CartPage> {
+    await this.header.openCart();
+    return this.transitionTo(CartPage);
+  }
+
+  async logout(): Promise<LoginPage> {
+    await this.header.choose('Logout');
+    return this.transitionTo(LoginPage);
+  }
+}
+```
+
+```ts
+// pom/pages/cart-page.ts
+import type { Locator, Page } from '@playwright/test';
+import { BasePage } from './base-page.ts';
+import { CheckoutInfoPage } from './checkout-pages.ts';
+
+export class CartPage extends BasePage {
+  protected readonly path = '/cart.html';
+  readonly loadedMarker: Locator;
+  readonly checkoutButton: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.loadedMarker = page.getByTestId('cart-list');
+    this.checkoutButton = page.getByRole('button', { name: 'Checkout' });
+  }
+
+  async itemNames(): Promise<string[]> {
+    return this.loadedMarker.getByTestId('inventory-item-name').allTextContents();
+  }
+
+  async checkout(): Promise<CheckoutInfoPage> {
+    await this.checkoutButton.click();
+    return this.transitionTo(CheckoutInfoPage);
+  }
+}
+```
+
+```ts
+// pom/pages/checkout-pages.ts
+import type { Locator, Page } from '@playwright/test';
+import { BasePage } from './base-page.ts';
+
+// Los datos llegan desde el test o una fábrica: la página no inventa clientes.
+export interface CheckoutCustomer {
+  firstName: string;
+  lastName: string;
+  postalCode: string;
+}
+
+export class CheckoutInfoPage extends BasePage {
+  protected readonly path = '/checkout-step-one.html';
+  readonly loadedMarker: Locator;
+  readonly firstName: Locator;
+  readonly lastName: Locator;
+  readonly postalCode: Locator;
+  readonly continueButton: Locator;
+  readonly errorMessage: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.firstName = page.getByPlaceholder('First Name');
+    this.lastName = page.getByPlaceholder('Last Name');
+    this.postalCode = page.getByPlaceholder('Zip/Postal Code');
+    this.continueButton = page.getByRole('button', { name: 'Continue' });
+    this.errorMessage = page.getByTestId('error');
+    this.loadedMarker = this.firstName;
+  }
+
+  async #fill(customer: Partial<CheckoutCustomer>): Promise<void> {
+    if (customer.firstName !== undefined) await this.firstName.fill(customer.firstName);
+    if (customer.lastName !== undefined) await this.lastName.fill(customer.lastName);
+    if (customer.postalCode !== undefined) await this.postalCode.fill(customer.postalCode);
+    await this.continueButton.click();
+  }
+
+  // Rama feliz: el estado avanza.
+  async continueWith(customer: CheckoutCustomer): Promise<CheckoutOverviewPage> {
+    await this.#fill(customer);
+    return this.transitionTo(CheckoutOverviewPage);
+  }
+
+  // Rama de validación: el estado NO cambia; se devuelve la misma instancia.
+  async continueExpectingError(customer: Partial<CheckoutCustomer>): Promise<this> {
+    await this.#fill(customer);
+    await this.errorMessage.waitFor();
+    return this;
+  }
+}
+
+export class CheckoutOverviewPage extends BasePage {
+  protected readonly path = '/checkout-step-two.html';
+  readonly loadedMarker: Locator;
+  readonly finishButton: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.loadedMarker = page.getByTestId('total-label');
+    this.finishButton = page.getByRole('button', { name: 'Finish' });
+  }
+
+  async totalValue(): Promise<number> {
+    return Number(((await this.loadedMarker.textContent()) ?? '').replace(/[^0-9.]/g, ''));
+  }
+
+  async finish(): Promise<CheckoutCompletePage> {
+    await this.finishButton.click();
+    return this.transitionTo(CheckoutCompletePage);
+  }
+}
+
+export class CheckoutCompletePage extends BasePage {
+  protected readonly path = '/checkout-complete.html';
+  readonly loadedMarker: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.loadedMarker = page.getByTestId('complete-header');
+  }
+}
+```
+
+Fíjate en la **delegación** de `InventoryPage.logout()`: el componente del header hace el clic, y la página decide el destino con `transitionTo(LoginPage)`. El componente sigue sin conocer ninguna página.
+
+```ts
+// tests/modulo-13/staff/navigation.spec.ts
+import { USERS } from '../../../data/users.ts';
+import { expect, test } from '../../../pom/fixtures.ts';
+
+const customer = { firstName: 'Ana', lastName: 'Ruiz', postalCode: '97000' };
+
+test('el camino feliz es una cadena de transiciones tipadas', async ({ loginPage }) => {
+  const complete = await (
+    await (
+      await (await (await loginPage.loginAs(USERS.standard)).addToCart('Sauce Labs Onesie')).openCart()
+    ).checkout()
+  ).continueWith(customer);
+  const done = await complete.finish();
+
+  await expect(done.loadedMarker).toHaveText('Thank you for your order!');
+});
+
+test('la misma transición tiene dos destinos: autenticado o rechazado', async ({ pages }) => {
+  const standard = await (await pages.get('login').open()).attempt(USERS.standard);
+  // expect() no estrecha tipos: la guarda explícita sí, y desbloquea standard.page.logout().
+  if (standard.status !== 'authenticated') throw new Error(`Login inesperadamente rechazado: ${standard.message}`);
+
+  const login = await (await standard.page.logout()).attempt(USERS.lockedOut);
+  // El compilador obliga a comprobar el estado antes de leer "message".
+  if (login.status !== 'rejected') throw new Error('Se esperaba un rechazo');
+  expect(login.message).toBe('Epic sadface: Sorry, this user has been locked out.');
+  await expect(login.page.loginButton).toBeVisible();
+});
+
+test('una validación fallida se queda en la misma página', async ({ inventoryPage }) => {
+  const info = await (await (await inventoryPage.addToCart('Sauce Labs Backpack')).openCart()).checkout();
+
+  const same = await info.continueExpectingError({ lastName: 'Ruiz' });
+
+  expect(same).toBe(info); // misma instancia: no hubo transición
+  await expect(same.errorMessage).toHaveText('Error: First Name is required');
+});
+```
+
+Los tres tests pasan. Hay dos detalles de tipado que vale la pena entender:
+
+- En el segundo test, `expect(standard.status).toBe('authenticated')` **no estrecharía el tipo**: para el compilador, `standard.page` seguiría siendo `InventoryPage | LoginPage`, y `standard.page.logout()` no compilaría (`Property 'logout' does not exist on type 'InventoryPage | LoginPage'`). Lo comprobamos: por eso el test usa una guarda `if` explícita.
+- En el tercer test, `expect(same).toBe(info)` comprueba que `continueExpectingError` devolvió **la misma instancia**: no hubo transición.
+
+**Caso de uso para SDET.** Un desarrollador agrega un paso de "confirmar dirección" entre el carrito y el pago. Con navegación tipada, `CartPage.checkout()` cambia su tipo de retorno y el compilador marca **cada** test afectado antes de ejecutar nada. Sin ella, descubrirías los tests rotos uno a uno en CI.
+
+### 13.10 Patrón Strategy para autenticación, a fondo
+
+La sección 13.4 presentó el patrón con dos estrategias simples. La versión de nivel Staff resuelve tres problemas que aparecen al escalar:
+
+1. **Un solo login real por worker**, no uno por test.
+2. **Estado completo:** cookies **y** `localStorage`. Sauce Demo guarda el carrito en `localStorage` (`cart-contents: "[4]"` después de agregar la mochila; lo comprobamos inspeccionando el `storageState`).
+3. **Selección configurable**: por variable de entorno para toda la ejecución, o por test con un tag.
+
+```ts
+// pom/auth/authentication-strategy.ts
+import type { Browser, BrowserContext, Page, TestInfo } from '@playwright/test';
+import type { Credentials } from '../../data/users.ts';
+import { LoginPage } from '../pages/login-page.ts';
+
+export type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
+export type AuthStrategyName = 'ui' | 'storage-state';
+
+// El contrato: después de authenticate(), el contexto de la página tiene una sesión válida para user.
+export interface AuthenticationStrategy {
+  readonly name: AuthStrategyName;
+  authenticate(page: Page, user: Credentials): Promise<void>;
+}
+
+// Recorre el formulario real: lenta, pero es la única que prueba el login.
+export class UiAuthStrategy implements AuthenticationStrategy {
+  readonly name = 'ui';
+
+  async authenticate(page: Page, user: Credentials): Promise<void> {
+    const login = await new LoginPage(page).open();
+    await login.loginAs(user);
+  }
+}
+
+// Inyecta un estado ya capturado (cookies + localStorage) sin cargar ninguna página.
+export class StorageStateAuthStrategy implements AuthenticationStrategy {
+  readonly name = 'storage-state';
+  readonly #states: Readonly<Record<string, StorageState>>;
+
+  constructor(states: Readonly<Record<string, StorageState>>) {
+    this.#states = states;
+  }
+
+  async authenticate(page: Page, user: Credentials): Promise<void> {
+    const state = this.#states[user.username];
+    if (state === undefined) throw new Error(`No hay un storageState capturado para ${user.username}`);
+    const context = page.context();
+    // Cookies: se aplican de una vez al contexto, antes de cualquier navegación.
+    await context.addCookies(state.cookies);
+    // localStorage no tiene API directa en el contexto: un init script lo escribe antes que la app arranque.
+    for (const origin of state.origins) {
+      await context.addInitScript(
+        ({ origin: target, entries }) => {
+          if (window.location.origin !== target) return;
+          for (const { name, value } of entries) window.localStorage.setItem(name, value);
+        },
+        { origin: origin.origin, entries: origin.localStorage },
+      );
+    }
+  }
+}
+
+// Captura el estado una vez (login real en un contexto aparte) para reutilizarlo después.
+export async function captureStorageState(browser: Browser, baseURL: string, user: Credentials): Promise<StorageState> {
+  const context = await browser.newContext({ baseURL });
+  try {
+    await new UiAuthStrategy().authenticate(await context.newPage(), user);
+    return await context.storageState();
+  } finally {
+    await context.close();
+  }
+}
+
+// Resolver: el contexto del test manda (tag @auth-ui), después la variable de entorno, y por defecto la rápida.
+export function resolveAuthStrategyName(testInfo: Pick<TestInfo, 'tags'>, env = process.env.AUTH_STRATEGY): AuthStrategyName {
+  if (testInfo.tags.includes('@auth-ui')) return 'ui';
+  if (env === undefined || env === '') return 'storage-state';
+  if (env === 'ui' || env === 'storage-state') return env;
+  throw new Error(`AUTH_STRATEGY inválida: "${env}". Valores permitidos: ui, storage-state`);
+}
+```
+
+**Bajo el capó.**
+
+- `StorageState` se deriva del tipo de retorno de `context.storageState()`. Si una versión futura de Playwright agrega campos, el tipo se actualiza solo.
+- `addCookies` aplica todas las cookies al contexto de una sola vez, antes de cualquier navegación: es la inyección **atómica** del estado.
+- `localStorage` no tiene una API en el contexto, porque pertenece a cada origen. Un **init script** (`addInitScript`) corre en cada documento antes que los scripts de la aplicación, y escribe las claves solo si el origen coincide.
+- El resolver aplica una **precedencia explícita**: el tag del test gana sobre la variable de entorno, y por defecto se usa la estrategia rápida. Un valor desconocido falla de inmediato con un mensaje que lista los valores válidos, en lugar de caer en silencio a un valor por defecto.
+
+```ts
+// tests/modulo-13/staff/auth-strategy.spec.ts
+import { USERS } from '../../../data/users.ts';
+import { resolveAuthStrategyName } from '../../../pom/auth/authentication-strategy.ts';
+import { expect, test } from '../../../pom/fixtures.ts';
+
+test('el resolver prioriza el tag, después la variable de entorno', () => {
+  expect(resolveAuthStrategyName({ tags: ['@auth-ui'] }, 'storage-state')).toBe('ui');
+  expect(resolveAuthStrategyName({ tags: [] }, 'ui')).toBe('ui');
+  expect(resolveAuthStrategyName({ tags: [] }, undefined)).toBe('storage-state');
+  expect(() => resolveAuthStrategyName({ tags: [] }, 'sso')).toThrow('AUTH_STRATEGY inválida: "sso"');
+});
+
+test('storage-state autentica sin cargar ninguna página', async ({ page, authStrategy, pages }) => {
+  expect(authStrategy.name).toBe('storage-state');
+  await authStrategy.authenticate(page, USERS.standard);
+  expect(page.url()).toBe('about:blank'); // ninguna navegación hasta aquí
+
+  const inventory = await pages.get('inventory').open();
+  expect(await inventory.productNames()).toHaveLength(6);
+});
+
+test('la estrategia UI se elige por contexto con el tag @auth-ui', { tag: '@auth-ui' }, async ({ authStrategy, inventoryPage }) => {
+  expect(authStrategy.name).toBe('ui');
+  expect(await inventoryPage.productNames()).toHaveLength(6);
+});
+```
+
+El segundo test prueba la propiedad que hace valiosa a `storage-state`: después de `authenticate`, la página **sigue en `about:blank`**. No se cargó el login ni ninguna otra página, y aun así el inventario abre directamente con la sesión.
+
+| Situación | Estrategia | Cómo se elige |
+|---|---|---|
+| Tests que prueban el formulario de login | `ui` | Tag `@auth-ui` en el test |
+| Ejecución de diagnóstico, todo por la UI | `ui` | `AUTH_STRATEGY=ui npx playwright test` |
+| Todo lo demás | `storage-state` | Valor por defecto |
+
+### 13.11 `PageFactory` con registro tipado e instanciación perezosa
+
+La fábrica de la sección 13.3 tiene un getter por página: cada página nueva obliga a editar la clase. La versión de nivel Staff usa un **registro**: un objeto que asocia cada clave con su constructor. Agregar una página es agregar una línea al registro.
+
+```ts
+// pom/page-factory.ts
+import type { Page } from '@playwright/test';
+import { BasePage, type PageConstructor } from './pages/base-page.ts';
+import { CartPage } from './pages/cart-page.ts';
+import { CheckoutCompletePage, CheckoutInfoPage, CheckoutOverviewPage } from './pages/checkout-pages.ts';
+import { EmployeesPage } from './pages/employees-page.ts';
+import { InventoryPage } from './pages/inventory-page.ts';
+import { LoginPage } from './pages/login-page.ts';
+import { WebTablesPage } from './pages/web-tables-page.ts';
+
+// Registro único de páginas. "satisfies" comprueba que cada valor es un constructor de BasePage
+// SIN perder el tipo concreto de cada uno (login -> typeof LoginPage, no un constructor genérico).
+export const PAGE_REGISTRY = {
+  login: LoginPage,
+  inventory: InventoryPage,
+  cart: CartPage,
+  checkoutInfo: CheckoutInfoPage,
+  checkoutOverview: CheckoutOverviewPage,
+  checkoutComplete: CheckoutCompletePage,
+  employees: EmployeesPage,
+  webTables: WebTablesPage,
+} satisfies Record<string, PageConstructor<BasePage>>;
+
+export type PageKey = keyof typeof PAGE_REGISTRY;
+export type PageOf<K extends PageKey> = InstanceType<(typeof PAGE_REGISTRY)[K]>;
+
+// Una fábrica por test (por Page): crea cada página la primera vez que se pide y la reutiliza.
+export class PageFactory {
+  readonly #page: Page;
+  readonly #cache = new Map<PageKey, BasePage>();
+
+  constructor(page: Page) {
+    this.#page = page;
+  }
+
+  get<K extends PageKey>(key: K): PageOf<K> {
+    const cached = this.#cache.get(key);
+    // El Map no recuerda la relación clave -> tipo; el registro sí la garantiza al crear.
+    if (cached !== undefined) return cached as PageOf<K>;
+    const created = new PAGE_REGISTRY[key](this.#page) as PageOf<K>;
+    this.#cache.set(key, created);
+    return created;
+  }
+
+  // Cuántas páginas se instanciaron realmente: útil para comprobar la pereza.
+  get instantiated(): readonly PageKey[] {
+    return [...this.#cache.keys()];
+  }
+}
+```
+
+**Bajo el capó: cómo se conserva el tipo de cada página.**
+
+- `satisfies Record<string, PageConstructor<BasePage>>` comprueba que **cada valor** del registro es un constructor de una página, sin ensanchar su tipo. Una anotación `: Record<string, PageConstructor<BasePage>>` sí lo ensancharía, y `get('cart')` devolvería un `BasePage` genérico.
+- `PageKey` es la unión de las claves (`'login' | 'inventory' | …`), así que `pages.get('carrito')` no compila.
+- `PageOf<K>` usa `InstanceType` (Módulo 7 del manual de TypeScript) para obtener el tipo de la instancia que construye cada constructor: `PageOf<'cart'>` es `CartPage`.
+- El `Map` guarda las instancias creadas. Como un `Map` no puede recordar que la clave `'cart'` corresponde a un `CartPage`, hace falta una conversión de tipo (`as PageOf<K>`) al leer. Es segura porque **solo** el registro crea instancias para cada clave.
+
+**Instanciación perezosa.** Nada se construye hasta que se pide, y cada página se construye una sola vez por test. El costo de construir un Page Object es mínimo, porque los localizadores son recetas, no búsquedas. La pereza importa por otra razón: **la fábrica nunca construye páginas que el test no usa**, así que el constructor de una página rota no puede romper tests que no la necesitan.
+
+```ts
+// tests/modulo-13/staff/page-factory.spec.ts
+import { expect, test } from '../../../pom/fixtures.ts';
+import { CartPage } from '../../../pom/pages/cart-page.ts';
+
+test('la fábrica crea perezosamente y reutiliza la instancia', ({ pages }) => {
+  expect(pages.instantiated).toEqual([]);
+
+  const cart = pages.get('cart');
+  expect(cart).toBeInstanceOf(CartPage); // tipo concreto: CartPage, no BasePage
+  expect(pages.get('cart')).toBe(cart); // misma instancia
+  expect(pages.instantiated).toEqual(['cart']); // ninguna otra página se construyó
+});
+```
+
+> **Nota:** La caché vive dentro de la fábrica, y la fábrica es una fixture de alcance `test` (sección siguiente). Cada test recibe una fábrica nueva, así que **nunca** se comparte una instancia de página entre tests: no hay fugas de estado ni de memoria entre ellos.
+
+### 13.12 Fixtures tipadas para las páginas
+
+La pieza final conecta todo con `test.extend`. Las fixtures exponen la fábrica y las páginas de uso más frecuente **ya listas**: navegadas, autenticadas y con su carga verificada.
+
+```ts
+// pom/fixtures.ts
+import { test as base } from '@playwright/test';
+import { USERS } from '../data/users.ts';
+import {
+  captureStorageState,
+  resolveAuthStrategyName,
+  StorageStateAuthStrategy,
+  UiAuthStrategy,
+  type AuthenticationStrategy,
+  type StorageState,
+} from './auth/authentication-strategy.ts';
+import { PageFactory } from './page-factory.ts';
+import type { InventoryPage } from './pages/inventory-page.ts';
+import type { LoginPage } from './pages/login-page.ts';
+
+type WorkerFixtures = {
+  // Un login real por worker; todos los tests del worker reutilizan el estado capturado.
+  sessionStates: Readonly<Record<string, StorageState>>;
+};
+
+export type AppPages = {
+  authStrategy: AuthenticationStrategy;
+  pages: PageFactory;
+  // Páginas "listas para usar": la fixture ya navegó y verificó la carga.
+  loginPage: LoginPage;
+  inventoryPage: InventoryPage;
+};
+
+export const test = base.extend<AppPages, WorkerFixtures>({
+  sessionStates: [
+    async ({ browser }, use, workerInfo) => {
+      const baseURL = workerInfo.project.use.baseURL;
+      if (baseURL === undefined) throw new Error('El proyecto necesita use.baseURL');
+      await use({ [USERS.standard.username]: await captureStorageState(browser, baseURL, USERS.standard) });
+    },
+    { scope: 'worker' },
+  ],
+
+  authStrategy: async ({ sessionStates }, use, testInfo) => {
+    const name = resolveAuthStrategyName(testInfo);
+    await use(name === 'ui' ? new UiAuthStrategy() : new StorageStateAuthStrategy(sessionStates));
+  },
+
+  pages: async ({ page }, use) => {
+    await use(new PageFactory(page));
+  },
+
+  loginPage: async ({ pages }, use) => {
+    await use(await pages.get('login').open());
+  },
+
+  inventoryPage: async ({ page, authStrategy, pages }, use) => {
+    await authStrategy.authenticate(page, USERS.standard);
+    await use(await pages.get('inventory').open());
+  },
+});
+
+export { expect } from '@playwright/test';
+```
+
+**Bajo el capó: el orden topológico.** Playwright no ejecuta las fixtures en el orden en que las declaras, sino en el que exige el **grafo de dependencias** (sección 13.7): antes de crear una fixture, crea todas las que esa fixture pide en sus parámetros. Para verlo con datos reales, este reporter mínimo imprime los pasos de categoría `fixture` que registra el propio motor de Playwright:
+
+```ts
+// reporters/fixture-order-reporter.ts
+import type { Reporter, TestCase, TestResult, TestStep } from '@playwright/test/reporter';
+
+// Imprime el orden real en que Playwright crea ("Before Hooks") y destruye ("After Hooks")
+// las fixtures de cada test. Los datos vienen del propio motor: cada fixture es un paso de categoría "fixture".
+export default class FixtureOrderReporter implements Reporter {
+  onTestBegin(test: TestCase): void {
+    console.log(test.title);
+  }
+
+  onStepBegin(_test: TestCase, _result: TestResult, step: TestStep): void {
+    if (step.category === 'hook') console.log(`  ${step.title}`);
+    if (step.category === 'fixture') console.log(`    ${step.title}`);
+  }
+
+  printsToStdio(): boolean {
+    return true;
+  }
+}
+```
+
+Salida real con `npx playwright test tests/modulo-13/staff/components.spec.ts -g "HeaderNavComponent" --workers=1 --reporter=./reporters/fixture-order-reporter.ts`:
+
+```text
+HeaderNavComponent: la página delega el logout y llega al login
+  Before Hooks
+    Fixture "browser"
+    Fixture "context"
+    Fixture "page"
+    Fixture "sessionStates"
+    Fixture "authStrategy"
+    Fixture "pages"
+    Fixture "inventoryPage"
+  After Hooks
+    Fixture "inventoryPage"
+    Fixture "pages"
+    Fixture "authStrategy"
+    Fixture "page"
+    Fixture "context"
+```
+
+Cómo leerla:
+
+1. El test pide `inventoryPage`, que depende de `page`, `authStrategy` y `pages`. Playwright resuelve esas dependencias en el orden de los parámetros.
+2. `page` arrastra `browser` y `context`, que se crean antes.
+3. `authStrategy` arrastra `sessionStates`, la fixture de worker que hace el único login real.
+4. `inventoryPage` se crea al final: cuando el test empieza, la página ya está autenticada, navegada y verificada.
+5. En "After Hooks", el desmontaje ocurre **exactamente en orden inverso**. `browser` y `sessionStates` no aparecen porque son de alcance `worker`: se destruyen cuando termina el worker, no después de cada test.
+
+**Caso de uso para SDET.** Con estas fixtures, el test de un flujo de compra empieza en su primera línea de negocio. La preparación es la misma para cada test (una sesión válida y la página verificada), vive en un solo lugar y aparece paso a paso en el reporte y en el trace.
+
+### 13.13 Reglas de calidad y anti-patrones
+
+Una arquitectura solo se sostiene si sus reglas son explícitas y, donde se puede, **automáticas**.
+
+#### Lo que está prohibido en un Page Object
+
+| Prohibido | Por qué | En su lugar |
+|---|---|---|
+| Aserciones de negocio (`expect(total).toBe(32.39)`) | La página deja de ser reutilizable: un test que espera otro total no puede usarla | Devolver el dato (`totalValue()`) y que el test lo verifique |
+| Datos duros (usuarios, productos, montos) | Acopla la página a un escenario | Recibirlos como parámetros desde el test o una fábrica |
+| `waitForTimeout` | Lento cuando sobra, inestable cuando falta | Esperar un estado: `waitFor`, marcador de carga, postcondición |
+| Devolver `Locator` "por las dudas" y dejar que el test haga clic | La lógica de interacción se dispersa en los tests | Métodos con intención: `addToCart(name)` |
+| Lógica condicional según el entorno (`if (process.env.CI)`) | El comportamiento depende de dónde corre | Configuración y fixtures |
+| Métodos que mezclan varios flujos (`loginAndBuyAndLogout`) | Imposibles de reutilizar por separado | Transiciones pequeñas que se encadenan |
+| Capturar y silenciar errores | El test pasa con la aplicación rota | Dejar que el error se propague con contexto |
+
+La línea entre **sincronizar** y **verificar** merece precisión:
+
+- **Sincronizar** (permitido en el Page Object): esperar un **estado técnico** para poder continuar. Ejemplos: el modal se cerró, la tabla terminó de redibujarse, el marcador de la página es visible.
+- **Verificar** (solo en el test): comprobar una **regla de negocio**. Ejemplos: el total es correcto, el usuario bloqueado ve un mensaje específico.
+
+#### Reglas automáticas con ESLint
+
+Las reglas de la tabla se revisan en code review, pero varias se pueden automatizar con la regla `no-restricted-syntax` de ESLint, que prohíbe cualquier construcción del código descrita con un **selector** sobre el árbol sintáctico (AST).
+
+> **Nota:** `typescript-eslint`, el parser habitual de TypeScript para ESLint, **no soporta TypeScript 7**: al cargarlo, falla con `Error: typescript-eslint does not support TS 7.0.` Para reglas **sintácticas** como estas no hace falta información de tipos, así que basta un parser que entienda la sintaxis de TypeScript sin depender del paquete `typescript`: `@babel/eslint-parser` con `@babel/preset-typescript`. Lo verificamos con ESLint 10.16.0.
+
+```bash
+npm install -D eslint @babel/core @babel/eslint-parser @babel/preset-typescript
+```
+
+```js
+// eslint.config.js
+import babelParser from '@babel/eslint-parser';
+
+// Parser de Babel con el preset de TypeScript: entiende la sintaxis de TS sin depender del paquete
+// "typescript", así que funciona con TypeScript 7 (typescript-eslint todavía no lo soporta).
+const typescriptSyntax = {
+  parser: babelParser,
+  parserOptions: { requireConfigFile: false, babelOptions: { presets: ['@babel/preset-typescript'] } },
+};
+
+export default [
+  {
+    files: ['tests/**/*.spec.ts'],
+    languageOptions: typescriptSyntax,
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "CallExpression[callee.object.name='page'][callee.property.name='locator']",
+          message: 'No uses page.locator() en los tests: expón el elemento desde un Page Object o un componente.',
+        },
+        {
+          selector: "CallExpression[callee.property.name='waitForTimeout']",
+          message: 'Nada de esperas fijas: espera un estado con una aserción web-first.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['pom/**/*.ts'],
+    languageOptions: typescriptSyntax,
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          // expect(x).toBe(...) es una aserción: va en el test. expect.poll(...) (sincronización) sí se permite.
+          selector: "CallExpression[callee.name='expect']",
+          message: 'Sin aserciones en Page Objects: devuelve el dato o el estado y deja que el test lo verifique.',
+        },
+      ],
+    },
+  },
+];
+```
+
+| Selector | Qué coincide | Qué deja pasar |
+|---|---|---|
+| `CallExpression[callee.object.name='page'][callee.property.name='locator']` | `page.locator('#id')` en un test | `inventory.items.filter(...)` y cualquier localizador de un Page Object |
+| `CallExpression[callee.property.name='waitForTimeout']` | `page.waitForTimeout(2000)` | Esperas por estado |
+| `CallExpression[callee.name='expect']` (solo en `pom/`) | `expect(locator).toHaveText(...)` | `expect.poll(...)`, cuyo `callee` es `expect.poll`, no `expect` |
+
+Para comprobar las reglas, estos dos archivos reúnen los anti-patrones:
+
+```ts
+// tests/modulo-13/staff/anti-patterns.spec.ts
+import { expect, test } from '@playwright/test';
+
+// Este archivo existe para que ESLint lo rechace.
+test('anti-patrones', async ({ page }) => {
+  await page.goto('https://www.saucedemo.com');
+  await page.locator('#user-name').fill('standard_user');
+  await page.waitForTimeout(2000);
+  await expect(page.getByRole('button', { name: 'Login' })).toBeVisible();
+});
+```
+
+```ts
+// pom/anti/god-page.ts
+import { expect, type Page } from '@playwright/test';
+
+export class GodPage {
+  readonly page: Page;
+
+  constructor(page: Page) {
+    this.page = page;
+  }
+
+  // Mezcla acción, dato duro y aserción de negocio en un solo método.
+  async buyBackpack(): Promise<void> {
+    await this.page.getByRole('button', { name: 'Add to cart' }).first().click();
+    await expect(this.page.getByTestId('shopping-cart-badge')).toHaveText('1');
+  }
+}
+```
+
+Salida real de `npx eslint tests/modulo-13/staff/anti-patterns.spec.ts pom/anti/god-page.ts`:
+
+```text
+pom/anti/god-page.ts
+  14:11  error  Sin aserciones en Page Objects: devuelve el dato o el estado y deja que el test lo verifique  no-restricted-syntax
+
+tests/modulo-13/staff/anti-patterns.spec.ts
+  7:9  error  No uses page.locator() en los tests: expón el elemento desde un Page Object o un componente  no-restricted-syntax
+  8:9  error  Nada de esperas fijas: espera un estado con una aserción web-first                           no-restricted-syntax
+
+✖ 3 problems (3 errors, 0 warnings)
+```
+
+Sobre todo el código de las secciones 13.8 a 13.12, `npx eslint` no reporta ningún problema, incluidos los `expect.poll` de sincronización del `DataTableComponent`.
+
+**Caso de uso para SDET.** Ejecuta ESLint en el pipeline de CI antes que los tests (`npx eslint tests pom`). Una revisión de código ya no tiene que discutir si un test puede usar `page.locator()`: el pipeline lo rechaza con un mensaje que explica la regla y la alternativa.
+
 ### Ejercicios del módulo 13
 
 #### Ejercicio 1 (básico): un componente para los artículos del carrito
@@ -10488,6 +13399,77 @@ Fixtures "account" -> "tenant" -> "cart" -> "account" form a dependency cycle: t
 ```
 
 El mensaje recorre el ciclo completo: así sabes exactamente qué dependencia romper.
+
+</details>
+
+#### Ejercicio 5 (reto): recorrer todas las páginas de una tabla
+
+Usando **solo la API pública** de `DataTableComponent` (sección 13.8), escribe en `pom/components/table-utils.ts` una función `collectAllRows(table, maxPages)` que reúna las filas de **todas** las páginas de la tabla de empleados de DataTables.
+
+Requisitos:
+
+1. No uses ningún localizador nuevo: solo `rows()`, `hasNextPage()` y `nextPage()`.
+2. Protege la función contra un bucle infinito: si se superan `maxPages` páginas, debe lanzar un error que lo explique.
+3. Escribe dos tests: con el tamaño de página por defecto (10) y con 25 por página.
+
+**Criterios de verificación:**
+
+| Comprobación | Resultado esperado |
+|---|---|
+| Filas reunidas con 10 por página | 57 |
+| Nombres distintos entre todas las filas | 57 (ninguna fila duplicada entre páginas) |
+| Estado al terminar | `Showing 51 to 57 of 57 entries` |
+| Filas reunidas con 25 por página | 57 |
+| `npx eslint` sobre la función y el test | Sin problemas |
+
+<details>
+<summary>Solución</summary>
+
+```ts
+// pom/components/table-utils.ts
+import type { DataTableComponent, TableRow } from './data-table-component.ts';
+
+// Recorre todas las páginas usando solo la API pública del componente.
+// maxPages protege contra un bucle infinito si "Next" nunca se deshabilita.
+export async function collectAllRows(table: DataTableComponent, maxPages = 100): Promise<TableRow[]> {
+  const all: TableRow[] = [...(await table.rows())];
+  for (let visited = 1; await table.hasNextPage(); visited++) {
+    if (visited >= maxPages) throw new Error(`Se superaron ${maxPages} páginas: ¿la paginación termina?`);
+    await table.nextPage();
+    all.push(...(await table.rows()));
+  }
+  return all;
+}
+```
+
+```ts
+// tests/modulo-13/staff/exercise-5.spec.ts
+import { collectAllRows } from '../../../pom/components/table-utils.ts';
+import { expect, test } from '../../../pom/fixtures.ts';
+
+test('reúne los 57 empleados recorriendo todas las páginas', async ({ pages }) => {
+  const { employees } = await pages.get('employees').open();
+
+  const all = await collectAllRows(employees);
+
+  expect(all).toHaveLength(57);
+  expect(new Set(all.map((row) => row['Name'])).size).toBe(57); // sin duplicados entre páginas
+  expect(await employees.statusText()).toBe('Showing 51 to 57 of 57 entries');
+});
+
+test('con 25 por página son 3 páginas y el mismo total', async ({ pages }) => {
+  const { employees } = await pages.get('employees').open();
+  await employees.setPageSize(25);
+
+  expect(await collectAllRows(employees)).toHaveLength(57);
+});
+```
+
+Los dos tests pasan, también con `--repeat-each=3`. Puntos clave:
+
+- **El bucle no lee el estado inmediatamente después del clic.** `nextPage()` ya espera a que el texto de estado cambie (su postcondición), así que la siguiente llamada a `rows()` lee la página nueva, no la anterior. Sin esa espera, el resultado tendría filas duplicadas, y la comprobación de 57 nombres distintos lo detectaría.
+- **La función vive fuera del componente.** Recorrer todas las páginas es una operación que **combina** las primitivas del componente; dejarla fuera mantiene la clase con una sola responsabilidad.
+- **`maxPages` convierte un cuelgue en un error con mensaje.** Si una tabla nunca deshabilita "Next" (un bug real de algunas implementaciones), el test falla rápido y explica por qué.
 
 </details>
 

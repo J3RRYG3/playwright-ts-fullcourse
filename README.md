@@ -8,7 +8,7 @@ A practice project for learning test automation with **Playwright** and **TypeSc
 |---|---|
 | [TypeScript for SDETs: The Ultimate Course](ts-course/typescript-ultimate-course.md) | The main TypeScript manual: 9 modules with exercises and solutions |
 | [Ultimate TypeScript Manual (PDF)](ts-course/UltimateTSManual.pdf) | The same manual as a printable PDF, with bookmarks and every solution visible |
-| [Playwright Ultimate Course](ts-course/playwright-ultimate-course.md) | The corporate Playwright reference book in Spanish: 7 parts, 21 modules and an appendix ([PDF](ts-course/playwright-ultimate-course.pdf)) |
+| [Playwright Ultimate Course](ts-course/playwright-ultimate-course.md) | The corporate Playwright reference book in Spanish: 7 parts, 22 modules (including 10.B: real-time networking, mTLS, component testing and flakiness governance) and an appendix ([PDF](ts-course/playwright-ultimate-course.pdf)) |
 | [TypeScript para SDETs: El curso definitivo](ts-course/manual-definitivo-ts.md) | The full manual in Latin American Spanish, including the code |
 | [Manual definitivo de TypeScript (PDF)](ts-course/manual-definitivo-TS.pdf) | The Spanish manual as a printable PDF |
 | [TypeScript Quick Lessons](ts-course/ts-crash-course.md) | Short personal notes with the TypeScript basics |

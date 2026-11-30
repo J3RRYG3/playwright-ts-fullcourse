@@ -35,9 +35,10 @@ Si `.venv` no existe, `build.mjs` usa el `python3` del sistema, que entonces nec
    - Resalta el código con `highlight.js` (TypeScript, Bash, JSON, YAML, Gherkin, Dockerfile).
    - Abre todos los `<details>`, porque en papel no se puede hacer clic.
    - Asigna clases a las partes (`# Parte …`) y a los módulos (`## Módulo N …`, `## Module N …`, `## Apéndice …`) para los saltos de página.
-2. Imprime el HTML con `page.pdf()` del Chromium de Playwright: tamaño carta, `outline: true` para los marcadores y `tagged: true` para la accesibilidad.
-3. **`fix_outline.py`** restaura los títulos de los marcadores (Chromium elimina el espacio donde un título se corta de línea) y fija el título del documento.
-4. **`verify_pdf.py`** comprueba el PDF final contra su Markdown y termina con error si algo no cuadra:
+2. **Guarda de desbordamiento:** antes de imprimir, mide el HTML al ancho útil de la hoja carta. Si algún elemento es más ancho que la hoja, el proceso **falla** e indica cuál y en qué sección. Sin esta guarda, Chromium encoge todo el documento en silencio para que ese elemento quepa: el texto se ve más chico y el PDF tiene menos páginas. `styles.css` evita la mayoría de los casos (`overflow-wrap: anywhere` en código y celdas, `white-space: break-spaces` en bloques de código).
+3. Imprime el HTML con `page.pdf()` del Chromium de Playwright: tamaño carta, `outline: true` para los marcadores y `tagged: true` para la accesibilidad.
+4. **`fix_outline.py`** restaura los títulos de los marcadores (Chromium elimina el espacio donde un título se corta de línea) y fija el título del documento.
+5. **`verify_pdf.py`** comprueba el PDF final contra su Markdown y termina con error si algo no cuadra:
    - **Partes y módulos:** cada uno debe tener su marcador en el PDF. Imprime la página donde empieza cada uno.
    - **Soluciones:** cuenta los `<summary>` del Markdown y los títulos de solución ("Solution"/"Solución") del PDF; los dos números deben coincidir. Imprime también la página de la última solución.
 

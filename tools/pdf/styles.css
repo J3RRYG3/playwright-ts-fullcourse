@@ -20,13 +20,16 @@ h5 { font-size: 11pt; margin-top: 14px; color: #3d444d; }
 p, li { orphans: 3; widows: 3; }
 a { color: #0969da; text-decoration: none; }
 
-code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9pt; background: #eff1f3; padding: 1px 4px; border-radius: 4px; }
-pre.code { position: relative; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font-size: 8.6pt; line-height: 1.45; }
+/* overflow-wrap: anywhere permite partir tokens largos sin espacios (selectores, rutas, URLs).
+   Sin esto, un solo elemento más ancho que la hoja hace que Chromium encoja TODO el documento. */
+code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9pt; background: #eff1f3; padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+/* break-spaces (no pre-wrap): los espacios de alineación también se parten; con pre-wrap "cuelgan" fuera del borde. */
+pre.code { position: relative; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; white-space: break-spaces; overflow-wrap: anywhere; font-size: 8.6pt; line-height: 1.45; }
 pre.code code { background: none; padding: 0; font-size: inherit; }
 pre.code .lang { position: absolute; top: 3px; right: 8px; font-size: 7pt; color: #8c959f; text-transform: uppercase; font-family: -apple-system, Arial, sans-serif; }
 
 table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 9.5pt; }
-th, td { border: 1px solid #d0d7de; padding: 5px 8px; vertical-align: top; text-align: left; }
+th, td { border: 1px solid #d0d7de; padding: 5px 8px; vertical-align: top; text-align: left; overflow-wrap: anywhere; }
 th { background: #f6f8fa; }
 tr { break-inside: avoid; page-break-inside: avoid; }
 

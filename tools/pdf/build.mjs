@@ -97,6 +97,31 @@ ${marked.parse(markdown)}
   return { html, title };
 }
 
+// Si un elemento es más ancho que el área imprimible, Chromium encoge TODO el documento para que quepa
+// (el texto se ve más chico y el PDF tiene menos páginas), sin avisar. Esta guarda mide el HTML al ancho
+// útil de la hoja carta y falla mostrando qué elementos desbordan.
+async function assertNoOverflow(page, name) {
+  const printableWidth = Math.round(8.5 * 96 - (32 / 25.4) * 96); // 8.5in menos 16 mm por lado, a 96 dpi
+  await page.setViewportSize({ width: printableWidth, height: 1000 });
+  await page.emulateMedia({ media: "print" });
+  const offenders = await page.evaluate((limit) => {
+    const found = [];
+    for (const el of document.querySelectorAll("body *")) {
+      if (el.closest(".cover")) continue;
+      const parentOverflows = el.parentElement && el.parentElement.getBoundingClientRect().right > limit + 1;
+      if (el.getBoundingClientRect().right > limit + 1 && !parentOverflows) {
+        const heading = [...document.querySelectorAll("h2, h3, h4")].filter((h) => h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING).pop();
+        found.push(`${el.tagName} (${Math.round(el.getBoundingClientRect().right)}px > ${limit}px) en "${heading?.textContent ?? "?"}": ${(el.textContent ?? "").replace(/\s+/g, " ").slice(0, 80)}`);
+      }
+    }
+    return found;
+  }, printableWidth);
+  await page.emulateMedia({ media: null });
+  if (offenders.length > 0) {
+    throw new Error(`${name}: ${offenders.length} elemento(s) más anchos que la hoja; Chromium encogería todo el PDF:\n  ${offenders.join("\n  ")}`);
+  }
+}
+
 async function build(name, browser) {
   const book = books[name];
   const workDir = path.join(toolsDir, ".build");
@@ -110,6 +135,7 @@ async function build(name, browser) {
 
   const page = await browser.newPage();
   await page.goto(`file://${htmlPath}`, { waitUntil: "load" });
+  await assertNoOverflow(page, name);
   await page.pdf({
     path: rawPdf,
     format: "Letter",
